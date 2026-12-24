@@ -1,0 +1,8 @@
+*
+!.gitignore
+!.github/
+!.github/**
+!masa_panosu.pyw
+!requirements.txt
+!kur.bat
+!README.md
