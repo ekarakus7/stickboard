@@ -1,27 +1,33 @@
-# Masa Panosu
+# Stickboard
 
-Windows masaüstünde duran günlük / haftalık / aylık post-it panosu.
+A daily / weekly / monthly sticky note board that lives on your Windows desktop.
 
-## Kurulum (Windows 10/11)
+- **Day, Week, Month and Done** views of the same notes
+- Drag notes between days; tear single rows off a monthly to-do note
+- A torn row keeps the title of the note it came from
+- Comment lines next to each note on the day page
+- Everything scales as you resize the board
 
-Python kurmanıza gerek yok.
+## Install (Windows 10/11)
 
-1. [Son sürümden](../../releases/latest) `MasaPanosu-Windows.zip` dosyasını indirin.
-2. Zip'e sağ tıklayıp **Tümünü ayıkla** deyin.
-3. Çıkan klasörde `kur.bat` dosyasına çift tıklayın.
+You do not need Python.
 
-Program imzalı olmadığı için Windows "Windows kişisel bilgisayarınızı korudu"
-diyebilir: **Ek bilgi → Yine de çalıştır**.
+1. Download `Stickboard-Windows.zip` from the [latest release](../../releases/latest).
+2. Right-click the zip and choose **Extract All**.
+3. Double-click `install.bat` in the extracted folder.
 
-Kurulunca Windows açılışında kendiliğinden başlar (menüden kapatılabilir).
-Güncellemek için yeni zip'i indirip `kur.bat` dosyasını tekrar çalıştırın.
+The program is not code-signed, so Windows may say "Windows protected your PC".
+Choose **More info → Run anyway**.
 
-## Notlar nerede?
+After installing, it starts with Windows (you can turn this off in the menu).
+To update, download the new zip and run `install.bat` again.
 
-Yalnızca kendi bilgisayarınızda: `%APPDATA%\MasaPanosu\notlar.json`.
-Program internete hiçbir şey göndermez.
+## Where are my notes?
 
-## Kaynaktan çalıştırma
+Only on your computer, in `%APPDATA%\Stickboard\notes.json`.
+The program sends nothing over the internet.
+
+## Run from source
 
     pip install -r requirements.txt
-    pythonw masa_panosu.pyw
+    pythonw stickboard.pyw

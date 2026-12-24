@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Masa Panosu - masaüstünde duran günlük / haftalık / aylık post-it panosu.
+"""Stickboard - a daily / weekly / monthly sticky note board that lives on your desktop.
 
-Tüm notlar tek bir listede durur; Gün, Hafta, Ay ve Bitenler görünümleri aynı
-listeyi farklı çizer. Bu yüzden görünümler her zaman birbiriyle tutarlıdır.
+All notes are kept in a single list; the Day, Week, Month and Done views draw that
+same list differently, so they are always consistent with each other.
 
-Güç kullanımı: animasyon yok. Ekran yalnızca bir şey değişince çizilir,
-dakikada bir de "gün değişti mi" diye bakılır.
+Power use: no animation. The screen is repainted only when something changes,
+and once a minute it checks whether the date has changed.
 """
 import json
 import os
 import random
+import shutil
 import sys
 import uuid
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -26,30 +27,32 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontMetricsF,
                            QShortcut, QSyntaxHighlighter, QTextCharFormat,
                            QTextLayout, QTextOption)
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QMenu,
-                               QLineEdit, QPlainTextEdit, QSystemTrayIcon,
+                               QLineEdit, QMessageBox, QPlainTextEdit, QSystemTrayIcon,
                                QToolButton, QVBoxLayout, QWidget)
 
-APP = "MasaPanosu"
+APP = "Stickboard"
+OLD_APP = "MasaPanosu"        # former name; its notes are carried over
+OLD_VIEWS = {"gun": "day", "hafta": "week", "ay": "month", "biten": "done"}
 WINDOWS = sys.platform == "win32"
 
-AYLAR = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
-         "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"]
-GUNLER = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
-GUNLER_KISA = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]
+MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+         "August", "September", "October", "November", "December"]
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+DAYS_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
-# Post-it renkleri: (ad, renk)
-RENKLER = [("Sarı", "#FFE066"), ("Pembe", "#FFA8B8"), ("Mavi", "#9AD4F5"),
-           ("Yeşil", "#B9E58A"), ("Turuncu", "#FFC078"), ("Mor", "#D0BCF7")]
-PANO = "#2C3B29"
-TEBESIR = "#F3F5EA"
-MUREKKEP = "#26291F"
-KAGIT = "#F7F4E8"          # gün sayfasının kâğıdı
-KALEM = "#1D3A8F"          # biten işi karalayan tükenmez kalem
+# sticky note colors: (name, color)
+COLORS = [("Yellow", "#FFE066"), ("Pink", "#FFA8B8"), ("Blue", "#9AD4F5"),
+           ("Green", "#B9E58A"), ("Orange", "#FFC078"), ("Purple", "#D0BCF7")]
+BOARD_BG = "#2C3B29"
+CHALK = "#F3F5EA"
+INK = "#26291F"
+PAPER = "#F7F4E8"          # paper of the day page
+PEN = "#1D3A8F"          # ballpoint pen that scribbles out finished work
 
 HEADER, SHELF, PAD, EDGE = 50, 84, 12, 7
-POOL = 196                # aylık görünümde "yapılacaklar" köşesinin genişliği
+POOL = 196                # width of the "to-do" corner in month view
 STRIP, STRIP_GAP = 17, 2
-VIEWS = ("gun", "hafta", "ay", "biten")
+VIEWS = ("day", "week", "month", "done")
 
 
 def monday(d):
@@ -60,24 +63,24 @@ def month_key(d):
     return d.isoformat()[:7]
 
 
-# ---------------------------------------------------------------- veri
+# ---------------------------------------------------------------- data
 @dataclass(eq=False)
 class Note:
     id: str
     text: str
-    day: str              # "2026-12-24" = o gün, "2026-12" = o ayın yapılacaklar köşesi
+    day: str              # "2026-12-24" = that day, "2026-12" = that month's to-do corner
     color: int = 0
     done: bool = False
-    torn: bool = False    # başka bir post-it'ten yırtılmış parça
-    done_at: str = ""     # tamamlanma zamanı, "2026-12-24T14:05:00"
-    comments: list = field(default_factory=list)   # gün sayfasındaki yorum satırları
-    origin: str = ""      # tiklenen satırın koptuğu post-it'in id'si
-    origin_line: int = 0  # ve oradaki satır numarası
-    topic: str = ""       # yırtılan parçanın geldiği post-it'in başlığı
+    torn: bool = False    # a piece torn off another note
+    done_at: str = ""     # completion time, "2026-12-24T14:05:00"
+    comments: list = field(default_factory=list)   # comment lines on the day page
+    origin: str = ""      # id of the note a ticked row was torn from
+    origin_line: int = 0  # and its row number there
+    topic: str = ""       # title of the note a torn piece came from
 
     @property
     def done_date(self):
-        """Bittiği gün; eski notlarda bilgi yoksa notun günü / ayın ilk günü."""
+        """Day it was finished; older notes without it use their day / the 1st of the month."""
         if self.done_at:
             return date.fromisoformat(self.done_at[:10])
         return date.fromisoformat(self.day if len(self.day) > 7 else self.day + "-01")
@@ -93,11 +96,11 @@ class Note:
 
 
 class Store:
-    """Notları ve ayarları tek bir JSON dosyasında saklar."""
+    """Keeps notes and settings in a single JSON file."""
 
     def __init__(self, folder):
-        self.path = Path(folder) / "notlar.json"
-        self.backup = Path(folder) / "notlar.yedek.json"
+        self.path = Path(folder) / "notes.json"
+        self.backup = Path(folder) / "notes.backup.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.notes, self.settings = [], {}
         for p in (self.path, self.backup):
@@ -105,12 +108,12 @@ class Store:
                 continue
             try:
                 raw = json.loads(p.read_text("utf-8"))
-                known = {f.name for f in fields(Note)}    # tanınmayan alanları yok say
+                known = {f.name for f in fields(Note)}    # ignore unknown fields
                 notes = [Note(**{k: v for k, v in n.items() if k in known})
                          for n in raw["notes"]]
                 for n in notes:
                     date.fromisoformat(n.day if len(n.day) > 7 else n.day + "-01")
-                    n.color = int(n.color) % len(RENKLER)
+                    n.color = int(n.color) % len(COLORS)
                     n.comments = ([str(c) for c in n.comments]
                                   if isinstance(n.comments, list) else [])
                     try:
@@ -122,9 +125,9 @@ class Store:
                 self.notes, self.settings = notes, dict(raw.get("settings", {}))
                 break
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                # Bozuk dosyayı silme, kenara al; sonra yedeği dene.
+                # Don't delete a broken file, set it aside; then try the backup.
                 try:
-                    os.replace(p, p.with_suffix(".bozuk"))
+                    os.replace(p, p.with_suffix(".broken"))
                 except OSError:
                     pass
 
@@ -144,19 +147,19 @@ class Store:
             return False
 
     def on(self, key):
-        """O günün / ayın henüz bitmemiş notları."""
+        """Unfinished notes of a day / month."""
         return [n for n in self.notes if n.day == key and not n.done]
 
     def shown(self, key):
-        """Ekranda duranlar: önce bekleyenler, sonra bitenler (buruşuk)."""
+        """What is on screen: open notes first, then finished (crumpled) ones."""
         return sorted((n for n in self.notes if n.day == key), key=lambda n: n.done)
 
     def finished(self, key):
-        """"2026-12" ayında biten notlar."""
+        """Notes finished in month "2026-12"."""
         return [n for n in self.notes if n.done and month_key(n.done_date) == key]
 
     def put(self, note, key, before=None):
-        """Notu bir güne ya da ay köşesine koy; before verilirse onun önüne."""
+        """Put a note on a day or in the month corner; before `before` if given."""
         if before is note:
             return
         if note in self.notes:
@@ -165,25 +168,25 @@ class Store:
         self.notes.insert(self.notes.index(before) if before else len(self.notes), note)
 
 
-# ---------------------------------------------------------------- yazı yardımcıları
+# ---------------------------------------------------------------- text helpers
 def font(px, bold=False, strike=False):
     f = QFont()
     f.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Noto Sans", "DejaVu Sans"])
     f.setPixelSize(px)
     f.setWeight(QFont.DemiBold if bold else QFont.Normal)
     f.setStrikeOut(strike)
-    f.setHintingPreference(QFont.PreferNoHinting)   # ölçeklenince taşmasın
+    f.setHintingPreference(QFont.PreferNoHinting)   # so scaled text doesn't overflow
     return f
 
 
 def draw_box(p, r, checked=False, preview=False):
-    """Tik kutusu."""
+    """Tick box."""
     p.save()
-    p.setPen(QPen(QColor(MUREKKEP), max(1.4, r.width() / 11)))
-    p.setBrush(QColor(MUREKKEP) if checked else QColor(255, 255, 255, 225))
+    p.setPen(QPen(QColor(INK), max(1.4, r.width() / 11)))
+    p.setBrush(QColor(INK) if checked else QColor(255, 255, 255, 225))
     p.drawRoundedRect(r, 3, 3)
     if checked or preview:
-        ink = QColor("#FFFFFF" if checked else MUREKKEP)
+        ink = QColor("#FFFFFF" if checked else INK)
         ink.setAlphaF(1.0 if checked else .55)
         p.setPen(QPen(ink, max(1.8, r.width() / 8), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.setBrush(Qt.NoBrush)
@@ -195,7 +198,7 @@ def draw_box(p, r, checked=False, preview=False):
 
 
 def wrap(text, f, width, max_lines):
-    """Metni satırlara böler, sığmazsa son satırı ... ile kısaltır."""
+    """Split text into lines, ending the last one with ... if it doesn't fit."""
     out, fm = [], QFontMetricsF(f)
     if max_lines <= 0:
         return out
@@ -208,7 +211,7 @@ def wrap(text, f, width, max_lines):
         opt.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         lay.setTextOption(opt)
         lay.beginLayout()
-        # QTextLayout konumları UTF-16'dır; emoji için aynı birimde kes.
+        # QTextLayout positions are UTF-16; cut in the same unit for emoji.
         u16 = para.encode("utf-16-le", "surrogatepass")
         while para:
             line = lay.createLine()
@@ -233,7 +236,7 @@ def wrap(text, f, width, max_lines):
     return out
 
 
-# ---------------------------------------------------------------- not düzenleyici
+# ---------------------------------------------------------------- note editor
 class TitleBold(QSyntaxHighlighter):
     def highlightBlock(self, text):
         if self.currentBlock().blockNumber() == 0:
@@ -243,7 +246,7 @@ class TitleBold(QSyntaxHighlighter):
 
 
 class Editor(QFrame):
-    """Panonun üstünde açılan büyük post-it. İlk satır başlıktır."""
+    """Large note that opens over the board. The first line is the title."""
 
     def __init__(self, board):
         super().__init__(board)
@@ -252,7 +255,7 @@ class Editor(QFrame):
         self.setObjectName("editor")
         self.text = QPlainTextEdit(self)
         self.text.setFont(font(15))
-        self.text.setPlaceholderText("Başlık\nAlt satırlara ayrıntılar.\nAy köşesinde her satır\nyırtılabilir bir parça olur.")
+        self.text.setPlaceholderText("Title\nDetails on the lines below.\nIn the month corner each line\nbecomes a tear-off row.")
         self.text.setTabChangesFocus(True)
         self.text.setFrameShape(QFrame.NoFrame)
         self.bold = TitleBold(self.text.document())
@@ -263,18 +266,18 @@ class Editor(QFrame):
         row = QHBoxLayout()
         row.setSpacing(4)
         self.dots = []
-        for i, (name, col) in enumerate(RENKLER):
+        for i, (name, col) in enumerate(COLORS):
             b = self._button("", name)
             b.setFixedSize(20, 20)
             b.clicked.connect(lambda _=False, i=i: self.set_color(i))
             self.dots.append((b, col))
             row.addWidget(b)
         row.addStretch()
-        self.delete = self._button("Sil", "Notu sil")
+        self.delete = self._button("Delete", "Delete note")
         self.delete.clicked.connect(self.remove)
         row.addWidget(self.delete)
         box.addLayout(row)
-        self.tick = TickButton(board)          # düzenleyicinin yanındaki büyük kutu
+        self.tick = TickButton(board)          # the large box next to the editor
         self.tick.clicked = self.toggle_done
         self.text.installEventFilter(self)
         self.tick.hide()
@@ -291,16 +294,16 @@ class Editor(QFrame):
 
     def set_color(self, i):
         self.color = i
-        col = QColor(RENKLER[i][1])
+        col = QColor(COLORS[i][1])
         self.setStyleSheet(
             f"#editor{{background:{col.name()};border:1px solid {col.darker(135).name()};}}"
-            f"QPlainTextEdit{{background:transparent;color:{MUREKKEP};"
+            f"QPlainTextEdit{{background:transparent;color:{INK};"
             "selection-background-color:#2C3B29;selection-color:white;}"
-            f"QToolButton{{color:{MUREKKEP};background:transparent;border:none;"
+            f"QToolButton{{color:{INK};background:transparent;border:none;"
             f"border-radius:4px;padding:3px 7px;font-size:{round(13 * self.board.z)}px;}}"
             "QToolButton:hover{background:rgba(0,0,0,28);}")
         for j, (b, c) in enumerate(self.dots):
-            edge = f"2px solid {MUREKKEP}" if j == i else "1px solid rgba(0,0,0,90)"
+            edge = f"2px solid {INK}" if j == i else "1px solid rgba(0,0,0,90)"
             d = round(20 * self.board.z)
             b.setFixedSize(d, d)
             b.setStyleSheet(f"QToolButton{{background:{c};border:{edge};border-radius:{d // 2}px;padding:0}}")
@@ -312,7 +315,7 @@ class Editor(QFrame):
         self.text.setFont(font(round(15 * z)))
         self.text.setPlainText(note.text)
         area = QRect(8, 8, int(self.board.width() / z) - 16, int(self.board.height() / z) - 16)
-        side = self.board.fs(40)               # büyük tik kutusu
+        side = self.board.fs(40)               # large tick box
         w = min(max(int(anchor.width()), self.board.fs(262)), area.width() - side - 6)
         h = min(max(int(anchor.height()), self.board.fs(220)), area.height())
         r = QRect(int(anchor.x()), int(anchor.y()), w, h)
@@ -329,7 +332,7 @@ class Editor(QFrame):
             tx = r.left() - side - 6
         self.tick.setGeometry(scaled(QRect(tx, r.top(), side, side)))
         self.tick.checked = note.done
-        self.tick.setToolTip("Tiki kaldır" if note.done else "Tamamlandı")
+        self.tick.setToolTip("Untick" if note.done else "Done")
         self.show()
         self.raise_()
         self.tick.show()
@@ -339,7 +342,7 @@ class Editor(QFrame):
         self.text.moveCursor(self.text.textCursor().MoveOperation.End)
 
     def sync(self):
-        """Yazılanı nota aktar ve kaydet (pencereyi kapatmadan)."""
+        """Copy the text into the note and save, without closing."""
         if not self.note:
             return
         n, store = self.note, self.board.store
@@ -399,7 +402,7 @@ class TickButton(QWidget):
         self.checked, self.over, self.clicked = False, False, None
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
-        self.setAccessibleName("Tamamlandı")
+        self.setAccessibleName("Done")
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -423,13 +426,13 @@ class TickButton(QWidget):
 
 
 class CommentLine(QLineEdit):
-    """Gün sayfasında, satırın üstünde yerinde yazma kutusu."""
+    """In-place input on top of a line of the day page."""
 
     def __init__(self, board):
         super().__init__(board)
         self.board = board
         self.setFrame(False)
-        self.setStyleSheet(f"QLineEdit{{background:#FFF3B0;color:{MUREKKEP};padding:0 2px;"
+        self.setStyleSheet(f"QLineEdit{{background:#FFF3B0;color:{INK};padding:0 2px;"
                            "selection-background-color:#2C3B29;selection-color:white;}")
         self.returnPressed.connect(board.next_line)
         self.hide()
@@ -443,36 +446,37 @@ class CommentLine(QLineEdit):
 
     def focusOutEvent(self, e):
         super().focusOutEvent(e)
-        # Panoya tıklamayı mousePressEvent halleder.
+        # mousePressEvent handles clicks on the board.
         if e.reason() not in (Qt.PopupFocusReason, Qt.MouseFocusReason):
             self.board.sync_line()
 
 
-# ---------------------------------------------------------------- pano
+# ---------------------------------------------------------------- board
 class Board(QWidget):
     def __init__(self, store):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnBottomHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setWindowTitle("Masa Panosu")
+        self.setWindowTitle("Stickboard")
         self.setMinimumSize(760, 460)
         self.store = store
         s = store.settings
-        self.view = s.get("view") if s.get("view") in VIEWS else "hafta"
+        view = OLD_VIEWS.get(s.get("view"), s.get("view"))
+        self.view = view if view in VIEWS else "week"
         self.today = date.today()
         self.anchor = self.today
-        self.scroll = {}          # gün ya da ay -> kaydırma miktarı
+        self.scroll = {}          # day or month -> scroll offset
         self.hits, self.cells, self.placed, self.pieces = [], {}, [], []
         self.rows, self.groups = [], []
         self.hover = self.hover_note = None
-        self.line = None          # yazılan yorum: [not, sıra, yeni mi]
-        self.k = 1.0              # yerleşim birimi (büyütmeyi z yapar)
-        self.z = 1.0              # panonun tamamının büyütme oranı
+        self.line = None          # comment being typed: [note, index, is new]
+        self.k = 1.0              # layout unit (z does the zooming)
+        self.z = 1.0              # zoom factor of the whole board
         self.press = self.drag = None
         self.drag_pos = QPointF()
-        self.source = None        # yırtılıyorsa (asıl not, satır no)
-        self.before = None        # geri alma için (mesaj, notların eski hali)
+        self.source = None        # while tearing: (source note, row number)
+        self.before = None        # for undo: (message, previous notes)
         self.save_failed = False
         self.hwnd = 0
         self.editor = Editor(self)
@@ -482,7 +486,7 @@ class Board(QWidget):
         self.geo_timer.timeout.connect(self.save_geometry)
         self.toast_timer = QTimer(self, singleShot=True, interval=8000)
         self.toast_timer.timeout.connect(self.clear_toast)
-        self.flip_timer = QTimer(self, interval=700)   # sadece sürüklerken çalışır
+        self.flip_timer = QTimer(self, interval=700)   # runs only while dragging
         self.flip_timer.timeout.connect(self.flip_page)
         self.tick = QTimer(self, interval=60_000)
         self.tick.setTimerType(Qt.VeryCoarseTimer)
@@ -495,7 +499,7 @@ class Board(QWidget):
         self.restore_geometry()
         self.relayout()
 
-    # ---- pencere
+    # ---- window
     def restore_geometry(self):
         area = QApplication.primaryScreen().availableGeometry()
         g = self.store.settings.get("geometry")
@@ -522,7 +526,7 @@ class Board(QWidget):
         QTimer.singleShot(0, self.pin_to_desktop)
 
     def pin_to_desktop(self):
-        """Pencereyi masaüstüne bağla: Win+D'de kaybolmasın."""
+        """Attach the window to the desktop so Win+D doesn't hide it."""
         if not WINDOWS or self.hwnd:
             return
         import ctypes
@@ -543,7 +547,7 @@ class Board(QWidget):
         if WINDOWS and self.hwnd:
             import ctypes
             if not ctypes.windll.user32.IsWindow(self.hwnd):
-                # Windows Gezgini yeniden başladı, pencereyi de kapattı.
+                # Explorer restarted and closed the window with it.
                 restart()
                 return
         now = date.today()
@@ -576,9 +580,9 @@ class Board(QWidget):
         self.sync_line()
         self.save_geometry()
 
-    # ---- gezinme
+    # ---- navigation
     def fs(self, px):
-        """Pano büyüdükçe ölçülü büyüyen boyut."""
+        """A size that grows with the board."""
         return int(round(px * self.k))
 
     def commit_all(self):
@@ -603,9 +607,9 @@ class Board(QWidget):
         try:
             if step == 0:
                 self.anchor = self.today
-            elif self.view == "gun":
+            elif self.view == "day":
                 self.anchor += timedelta(days=step)
-            elif self.view == "hafta":
+            elif self.view == "week":
                 self.anchor += timedelta(days=7 * step)
             else:
                 m = self.anchor.year * 12 + self.anchor.month - 1 + step
@@ -619,37 +623,37 @@ class Board(QWidget):
 
     def heading(self):
         a = self.anchor
-        if self.view == "gun":
-            return f"{a.day} {AYLAR[a.month - 1]} {a.year}, {GUNLER[a.weekday()]}"
-        if self.view == "ay":
-            return f"{AYLAR[a.month - 1]} {a.year}"
-        if self.view == "biten":
+        if self.view == "day":
+            return f"{DAYS[a.weekday()]}, {a.day} {MONTHS[a.month - 1]} {a.year}"
+        if self.view == "month":
+            return f"{MONTHS[a.month - 1]} {a.year}"
+        if self.view == "done":
             count = len(self.store.finished(month_key(a)))
-            return f"{AYLAR[a.month - 1]} {a.year}  ·  {count} iş bitti"
+            return f"{MONTHS[a.month - 1]} {a.year}  ·  {count} done"
         a = monday(a)
         b = a + timedelta(days=6)
         left = str(a.day)
         if a.month != b.month:
-            left += " " + AYLAR[a.month - 1]
+            left += " " + MONTHS[a.month - 1]
         if a.year != b.year:
             left += f" {a.year}"
-        return f"{left} – {b.day} {AYLAR[b.month - 1]} {b.year}"
+        return f"{left} – {b.day} {MONTHS[b.month - 1]} {b.year}"
 
-    # ---- yerleşim
+    # ---- layout
     def relayout(self):
         self.hits, self.cells, self.placed, self.pieces = [], {}, [], []
         self.rows, self.groups = [], []
         self.pool_key = month_key(self.anchor)
         self.pool = QRectF()
-        # Pano büyüdükçe her şey birlikte büyür; yerleşim küçültülmüş ölçüde yapılır.
+        # Everything grows with the board; layout is done in unscaled units.
         fit = min(self.width() / 780, self.height() / 480)
         self.z = max(1.0, min(1.7, 1 + .75 * (fit - 1)))
         W, H = self.width() / self.z, self.height() / self.z
         y, h = 11, 30
         x = W - PAD
         for w, kind, arg in ((38, "menu", None), (6, None, None),
-                             (66, "view", "biten"), (36, "view", "ay"),
-                             (52, "view", "hafta"), (42, "view", "gun"), (10, None, None),
+                             (66, "view", "done"), (48, "view", "month"),
+                             (52, "view", "week"), (42, "view", "day"), (10, None, None),
                              (28, "go", 1), (58, "go", 0), (28, "go", -1)):
             w = w if kind == "menu" else self.fs(w)
             x -= w
@@ -657,11 +661,11 @@ class Board(QWidget):
                 self.hits.append((QRectF(x, y, w, h), kind, arg))
         self.header_right = x
         body = QRectF(PAD, HEADER, W - 2 * PAD, H - HEADER - PAD)
-        if self.view == "gun":
+        if self.view == "day":
             self.layout_day(body)
-        elif self.view == "biten":
+        elif self.view == "done":
             self.layout_done(body)
-        elif self.view == "hafta":
+        elif self.view == "week":
             shelf = self.fs(SHELF)
             self.pool = QRectF(PAD, H - shelf, W - 2 * PAD, shelf - PAD)
             self.layout_week(QRectF(PAD, HEADER, W - 2 * PAD, H - HEADER - shelf - 6))
@@ -674,22 +678,22 @@ class Board(QWidget):
         self.place_comment()
 
     def title_width(self, inner):
-        """Geniş notta tik kutusuna yer ayır; darda başlığa bırak."""
+        """Wide notes reserve room for the tick box; narrow ones leave it to the title."""
         return inner - self.fs(14) if inner >= 90 else inner
 
     def topic_height(self, n):
         return self.fs(15) if n.topic else 0
 
     def paint_topic(self, p, n, x, y, width):
-        """Parçanın üstünde küçük konu başlığı."""
+        """Small topic title on top of a torn piece."""
         f = font(self.fs(11), True)
         s = QFontMetricsF(f).elidedText(n.topic, Qt.ElideRight, width)
-        self.text(p, QRectF(x, y, width + 2, self.fs(14)), s, f, MUREKKEP, alpha=.6)
+        self.text(p, QRectF(x, y, width + 2, self.fs(14)), s, f, INK, alpha=.6)
 
     def note_height(self, n, width, badge=False):
         inner = width - 18
         extra = self.fs(16) if badge and n.comments else 0
-        if n.done and self.view != "biten":      # buruşunca küçülür: yalnız başlık
+        if n.done and self.view != "done":      # crumpling shrinks it: title only
             count = len(wrap(n.title, font(self.fs(14), True), self.title_width(inner - 6), 2))
             return max(28 + count * self.fs(18), self.fs(52)) + extra
         t = len(wrap(n.title, font(self.fs(14), True), self.title_width(inner), 4)) * self.fs(18)
@@ -719,15 +723,15 @@ class Board(QWidget):
                 y += nh + 7
 
     def strip_heights(self, notes, width, room):
-        """Ay şeritleri: (gösterilecek not sayısı, her birinin yüksekliği)."""
+        """Month strips: (number of notes shown, height of each)."""
         one, line = self.fs(STRIP), self.fs(14)
         fit = max(1, int((room + STRIP_GAP) // (one + STRIP_GAP)))
         count = len(notes) if len(notes) <= fit else fit - 1
         heights = [one] * count
-        if width >= 84:                       # dar panoda ince kalsın
+        if width >= 84:                       # stay slim on a narrow board
             spare = room - count * (one + STRIP_GAP)
             if count < len(notes):
-                spare -= one                  # "+N not daha" satırı
+                spare -= one                  # the "+N more" row
             f = font(self.fs(11), True)
             for i, n in enumerate(notes[:count]):
                 if spare >= line and len(wrap(n.title, f, width - 9, 2)) > 1:
@@ -763,7 +767,7 @@ class Board(QWidget):
                                   (d, len(notes) - count)))
 
     def week_heights(self, first, rows, width, head, total):
-        """Ay satırlarının yükseklikleri. Başlıklar sığsın diye kalabalık hafta uzar."""
+        """Heights of the month rows. A busy week grows so titles fit."""
         even = [total / rows] * rows
         if width < 84:
             return even
@@ -777,7 +781,7 @@ class Board(QWidget):
                     one + STRIP_GAP + (line if len(wrap(n.title, f, width - 9, 2)) > 1 else 0)
                     for n in notes))
             need.append(head + 2 + tallest)
-        floor = total / rows * .75                # boş hafta en fazla bu kadar kısalır
+        floor = total / rows * .75                # an empty week shrinks at most this far
         want = [max(0, n - total / rows) for n in need]
         spare = [max(0, total / rows - max(n, floor)) for n in need]
         if not sum(want):
@@ -787,7 +791,7 @@ class Board(QWidget):
         return [total / rows + w * share - s * taken for w, s in zip(want, spare)]
 
     def layout_shelf(self):
-        """Hafta görünümü: ayın yapılacakları altta tek sıra."""
+        """Week view: this month's to-dos in a row at the bottom."""
         r = self.pool
         self.hits.append((r, "pool", None))
         clip = r.adjusted(self.fs(136), 6, -6, -6)
@@ -800,14 +804,14 @@ class Board(QWidget):
                        clip, "card")
 
     def layout_corner(self):
-        """Ay görünümü: yanda, satırları yırtılabilen büyük post-it'ler."""
+        """Month view: large notes at the side whose rows can be torn off."""
         r = self.pool
         self.hits.append((r, "pool", None))
         clip = r.adjusted(7, self.fs(54), -7, -6)
         sheets, w = [], clip.width()
         box = self.fs(14)
         for n in self.store.shown(self.pool_key):
-            if n.done:                      # buruşuk kâğıttan satır yırtılmaz
+            if n.done:                      # rows can't be torn from crumpled paper
                 sheets.append((n, self.note_height(n, w), []))
                 continue
             h = 20 + self.topic_height(n) + self.fs(18) * len(wrap(n.title, font(self.fs(14), True), w - 18 - box, 3))
@@ -840,7 +844,7 @@ class Board(QWidget):
         return QRectF(rect.x() + 7, rect.y() + 5 + (self.fs(17) - s) / 2, s, s)
 
     def layout_day(self, paper):
-        """Gün sayfası: solda post-it'ler, sağlarında çizgili yorum satırları."""
+        """Day page: notes on the left, ruled comment lines beside them."""
         self.paper = paper
         clip = self.body_clip = paper.adjusted(2, 6, -2, -6)
         self.hits.append((paper, "paper", self.anchor))
@@ -864,7 +868,7 @@ class Board(QWidget):
             blocks.append((n, nh, rows, max(nh, used)))
         total = sum(b[3] + 20 for b in blocks) + 60
         limit = max(0, total - clip.height())
-        off = self.scroll["gun"] = min(self.scroll.get("gun", 0), limit)
+        off = self.scroll["day"] = min(self.scroll.get("day", 0), limit)
         y = clip.y() + 12 - off
         for n, nh, rows, height in blocks:
             self.place(n, QRectF(paper.x() + 18, y, nw, nh), clip, "big")
@@ -881,7 +885,7 @@ class Board(QWidget):
             y += height + 20
 
     def layout_done(self, body):
-        """Bitenler: güne göre gruplanmış, en yeni gün üstte."""
+        """Done: grouped by day, newest first."""
         clip = self.body_clip = body
         days = {}
         for n in self.store.finished(month_key(self.anchor)):
@@ -904,7 +908,7 @@ class Board(QWidget):
             groups.append((d, rows, hs, max(sum(hs) + gap * (len(hs) - 1), self.fs(48))))
         total = sum(g[3] + 24 for g in groups)
         limit = max(0, total - clip.height())
-        off = self.scroll["biten"] = min(self.scroll.get("biten", 0), limit)
+        off = self.scroll["done"] = min(self.scroll.get("done", 0), limit)
         y = clip.y() + 8 - off
         for d, rows, hs, height in groups:
             self.groups.append((d, QRectF(body.x(), y, body.width(), height),
@@ -942,21 +946,21 @@ class Board(QWidget):
                 return rect, kind, arg
         return None, None, None
 
-    # ---- çizim
+    # ---- painting
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        pano = QColor(PANO)
-        pano.setAlphaF(self.store.settings.get("opacity", 92) / 100)
+        bg = QColor(BOARD_BG)
+        bg.setAlphaF(self.store.settings.get("opacity", 92) / 100)
         p.setPen(QPen(QColor(255, 255, 255, 38), 1))
-        p.setBrush(pano)
+        p.setBrush(bg)
         p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 10, 10)
         p.scale(self.z, self.z)
         self.paint_header(p)
         target = self.drop_target()[0] if self.drag else ()
-        if self.view == "gun":
+        if self.view == "day":
             self.paint_page(p)
-        elif self.view == "biten":
+        elif self.view == "done":
             self.paint_done(p)
         else:
             for d, cell in self.cells.items():
@@ -966,29 +970,29 @@ class Board(QWidget):
             if note is not self.drag:
                 p.save()
                 p.setClipRect(clip)
-                past = (self.view != "biten" and len(note.day) > 7
+                past = (self.view != "done" and len(note.day) > 7
                         and note.day < self.today.isoformat())
                 if past and note is not self.hover_note:
                     p.setOpacity(.62)
                 self.paint_note(p, note, rect, style)
                 p.setOpacity(1)
-                if not self.drag and (note is self.hover_note or self.view == "biten"):
+                if not self.drag and (note is self.hover_note or self.view == "done"):
                     box = self.tick_box(rect, style)
                     over = self.hover == ("tick", note)
                     draw_box(p, box, note.done, over)
                 p.restore()
-        if self.view in ("hafta", "ay") and not any(
+        if self.view in ("week", "month") and not any(
                 len(n.day) > 7
                 and date.fromisoformat(n.day) in self.cells for n in self.store.notes):
-            self.paint_hint(p, "Not eklemek için bir güne tıkla.")
+            self.paint_hint(p, "Click a day to add a note.")
         for rect, kind, arg in self.hits:
             if kind == "more":
-                self.text(p, rect.adjusted(4, 0, 0, 0), f"+{arg[1]} not daha",
-                          font(self.fs(11), True), TEBESIR)
+                self.text(p, rect.adjusted(4, 0, 0, 0), f"+{arg[1]} more",
+                          font(self.fs(11), True), CHALK)
         if self.drag:
             line = self.drop_target()[1]
             if line:
-                p.setPen(QPen(QColor(TEBESIR), 2))
+                p.setPen(QPen(QColor(CHALK), 2))
                 p.drawLine(*line)
             size = QRectF(0, 0, 150, 40) if self.source else QRectF(0, 0, 136, 60)
             size.moveTopLeft(self.drag_pos - QPointF(20, 12))
@@ -1006,8 +1010,8 @@ class Board(QWidget):
         r = QRectF(PAD + 4, 12, self.header_right - PAD - 12, 28)
         if self.before or self.save_failed:
             f = font(self.fs(14), True)
-            s = ("Kaydedilemedi! Disk dolu olabilir." if self.save_failed
-                 else self.before[0] + "  Geri al")
+            s = ("Could not save! The disk may be full." if self.save_failed
+                 else self.before[0] + "  Undo")
             self.text(p, r, s, f, "#FFE066")
         else:
             size = self.fs(20)
@@ -1016,10 +1020,10 @@ class Board(QWidget):
                 size -= 1
             f = font(size, True)
             self.text(p, r, QFontMetricsF(f).elidedText(self.heading(), Qt.ElideRight, r.width()),
-                      f, TEBESIR)
-        labels = {("go", -1): "‹", ("go", 1): "›", ("go", 0): "Bugün",
-                  ("view", "gun"): "Gün", ("view", "hafta"): "Hafta", ("view", "ay"): "Ay",
-                  ("view", "biten"): "Bitenler"}
+                      f, CHALK)
+        labels = {("go", -1): "‹", ("go", 1): "›", ("go", 0): "Today",
+                  ("view", "day"): "Day", ("view", "week"): "Week", ("view", "month"): "Month",
+                  ("view", "done"): "Done"}
         for rect, kind, arg in self.hits:
             if kind not in ("go", "view", "menu"):
                 continue
@@ -1036,33 +1040,33 @@ class Board(QWidget):
             on = kind == "view" and arg == self.view
             if on or self.hover == (kind, arg):
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(TEBESIR) if on else QColor(255, 255, 255, 34))
+                p.setBrush(QColor(CHALK) if on else QColor(255, 255, 255, 34))
                 p.drawRoundedRect(box, 5, 5)
             big = labels[kind, arg] in "‹›"
             self.text(p, box, labels[kind, arg], font(self.fs(19 if big else 13), on),
-                      PANO if on else TEBESIR, Qt.AlignCenter)
+                      BOARD_BG if on else CHALK, Qt.AlignCenter)
 
     def paint_hint(self, p, sentence):
-        """Boş sayfada ortada tek cümle."""
+        """A single sentence in the middle of an empty page."""
         f = font(self.fs(14))
         fm = QFontMetricsF(f)
         grid = QRectF(PAD, HEADER, self.width() / self.z - 2 * PAD,
                       self.height() / self.z - HEADER - PAD)
-        if self.view == "hafta":
+        if self.view == "week":
             grid.setBottom(self.pool.top())
-        elif self.view == "ay":
+        elif self.view == "month":
             grid.setRight(self.pool.left())
         box = QRectF(0, 0, min(fm.horizontalAdvance(sentence) + 28, grid.width()), self.fs(34))
         box.moveCenter(grid.center())
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(PANO).darker(130))
+        p.setBrush(QColor(BOARD_BG).darker(130))
         p.drawRoundedRect(box, 8, 8)
-        self.text(p, box, sentence, f, TEBESIR, Qt.AlignCenter)
+        self.text(p, box, sentence, f, CHALK, Qt.AlignCenter)
 
     def paint_page(self, p):
-        """Gün sayfasının kâğıdı ve yorum satırları."""
+        """Paper and comment lines of the day page."""
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(KAGIT))
+        p.setBrush(QColor(PAPER))
         p.drawRoundedRect(self.paper, 6, 6)
         p.save()
         p.setClipRect(self.body_clip)
@@ -1073,32 +1077,32 @@ class Board(QWidget):
             if self.hover == ("line", (n, index, new)) and blank and not self.drag:
                 p.fillRect(rect, QColor("#FFF3B0"))
                 if not n.comments:
-                    self.text(p, rect.adjusted(4, 0, 0, 0), "Yorum yaz…", f, MUREKKEP, alpha=.55)
+                    self.text(p, rect.adjusted(4, 0, 0, 0), "Write a comment…", f, INK, alpha=.55)
             for k, line in enumerate(lines):
                 y = rect.y() + k * lh
                 p.setPen(QPen(QColor("#A9C4D6"), 1))
                 p.drawLine(QPointF(rect.x(), y + lh - 1), QPointF(rect.right(), y + lh - 1))
                 if not editing and line:
-                    self.text(p, QRectF(rect.x() + 4, y, rect.width() - 6, lh), line, f, MUREKKEP)
+                    self.text(p, QRectF(rect.x() + 4, y, rect.width() - 6, lh), line, f, INK)
         p.restore()
         if not self.placed:
             f = font(self.fs(15))
             self.text(p, self.paper,
-                      "Boş bir sayfa: yeni bir post-it açmak için kâğıda tıkla.",
-                      f, MUREKKEP, Qt.AlignCenter, .7)
+                      "A blank page: click the paper to add a sticky note.",
+                      f, INK, Qt.AlignCenter, .7)
 
     def paint_done(self, p):
         if not self.groups:
-            self.paint_hint(p, "Bir post-it'in tik kutusuna tıkla, biten işin burada görünsün.")
+            self.paint_hint(p, "Tick a note's box and finished work shows up here.")
             return
         p.save()
         p.setClipRect(self.body_clip)
         for d, r, count in self.groups:
             self.text(p, QRectF(r.x() + 4, r.y(), self.fs(152), self.fs(20)),
-                      f"{d.day} {AYLAR[d.month - 1]} {GUNLER[d.weekday()]}",
-                      font(self.fs(13), True), TEBESIR)
+                      f"{DAYS_SHORT[d.weekday()]}, {d.day} {MONTHS[d.month - 1]}",
+                      font(self.fs(13), True), CHALK)
             self.text(p, QRectF(r.x() + 4, r.y() + self.fs(22), self.fs(152), self.fs(18)),
-                      f"{count} iş bitti", font(self.fs(12)), TEBESIR, alpha=.8)
+                      f"{count} done", font(self.fs(12)), CHALK, alpha=.8)
             p.setPen(QPen(QColor(255, 255, 255, 45), 1))
             p.drawLine(QPointF(r.x(), r.bottom() + 12), QPointF(r.right(), r.bottom() + 12))
         lh, f = self.fs(17), font(self.fs(12))
@@ -1108,12 +1112,12 @@ class Board(QWidget):
                 for k, line in enumerate(comment):
                     mark = "• " if k == 0 else "   "
                     self.text(p, QRectF(rect.x() + 2, y, rect.width(), lh), mark + line,
-                              f, TEBESIR, alpha=.92)
+                              f, CHALK, alpha=.92)
                     y += lh
         p.restore()
 
     def paint_day(self, p, d, cell, target):
-        month = self.view == "ay"
+        month = self.view == "month"
         other = month and d.month != self.anchor.month
         today, weekend = d == self.today, d.weekday() > 4
         past = d < self.today
@@ -1133,7 +1137,7 @@ class Board(QWidget):
         if month:
             if cell.y() < HEADER + self.fs(20) + 1:
                 self.text(p, QRectF(cell.x(), HEADER - 2, cell.width(), self.fs(20)),
-                          GUNLER_KISA[d.weekday()], font(self.fs(12)), TEBESIR,
+                          DAYS_SHORT[d.weekday()], font(self.fs(12)), CHALK,
                           Qt.AlignCenter, .8)
             num = QRectF(cell.x() + 4, cell.y() + 3, self.fs(24), self.fs(17))
             nf = font(self.fs(12), True)
@@ -1141,23 +1145,23 @@ class Board(QWidget):
             f = font(self.fs(13), today)
             left = self.fs(40)
             fm = QFontMetricsF(font(self.fs(13), True))
-            wide = max(fm.horizontalAdvance(g) for g in GUNLER) <= cell.width() - left - 3
-            name = (GUNLER if wide else GUNLER_KISA)[d.weekday()]
+            wide = max(fm.horizontalAdvance(g) for g in DAYS) <= cell.width() - left - 3
+            name = (DAYS if wide else DAYS_SHORT)[d.weekday()]
             self.text(p, QRectF(cell.x() + left, cell.y() + 8, cell.width() - left - 2,
-                                self.fs(28)), name, f, TEBESIR, alpha=min(ink, .95))
+                                self.fs(28)), name, f, CHALK, alpha=min(ink, .95))
             num = QRectF(cell.x() + 6, cell.y() + 9, self.fs(30), self.fs(26))
             nf = font(self.fs(19), True)
         if today or self.hover == ("open", d):
             p.setPen(Qt.NoPen)
             p.setBrush(QColor("#FFE066") if today else QColor(255, 255, 255, 60))
             p.drawRoundedRect(num, 4, 4)
-        self.text(p, num, str(d.day), nf, MUREKKEP if today else TEBESIR, Qt.AlignCenter, ink)
+        self.text(p, num, str(d.day), nf, INK if today else CHALK, Qt.AlignCenter, ink)
         if self.hover == ("day", d) and not self.drag:
             plus = (QRectF(cell.right() - 20, cell.y() + 2, 17, self.fs(18)) if month else
                     QRectF(cell.x(), cell.bottom() - 28, cell.width(), 24))
             if month or not self.store.shown(d.isoformat()):
-                self.text(p, plus, "+" if month else "+ Not ekle",
-                          font(self.fs(16 if month else 13)), TEBESIR, Qt.AlignCenter, .9)
+                self.text(p, plus, "+" if month else "+ Add note",
+                          font(self.fs(16 if month else 13)), CHALK, Qt.AlignCenter, .9)
 
     def paint_pool(self, p, target):
         a = 85 if target else 34 if self.hover == ("pool", None) else 18
@@ -1166,38 +1170,38 @@ class Board(QWidget):
         p.drawRoundedRect(self.pool, 5, 5)
         r, empty = self.pool, not self.store.shown(self.pool_key)
         now = self.pool_key == month_key(self.today)
-        month = "Bu ay" if now else AYLAR[self.anchor.month - 1] + " ayı"
-        if self.view == "hafta":
+        month = "This month" if now else MONTHS[self.anchor.month - 1]
+        if self.view == "week":
             w = self.fs(124)
             bold = font(self.fs(13), True)
-            for i, s in enumerate((month, "yapılacaklar")):
+            for i, s in enumerate((month, "to-do")):
                 self.text(p, QRectF(r.x() + 10, r.y() + 9 + i * self.fs(17), w, self.fs(18)),
-                          s, bold, TEBESIR)
+                          s, bold, CHALK)
             self.text(p, QRectF(r.x() + 10, r.y() + 11 + self.fs(34), w, self.fs(18)),
-                      "+ Not ekle", font(self.fs(12)), TEBESIR, alpha=.8)
+                      "+ Add note", font(self.fs(12)), CHALK, alpha=.8)
             if empty:
                 self.text(p, r.adjusted(self.fs(140), 0, -8, 0),
-                          "Buraya yaz, sonra istediğin güne sürükle.", font(self.fs(13)),
-                          TEBESIR, alpha=.8)
+                          "Write here, then drag it to any day.", font(self.fs(13)),
+                          CHALK, alpha=.8)
             return
-        title = month + " yapılacaklar"
+        title = month + " to-do"
         size = self.fs(14)
         while size > 11 and QFontMetricsF(font(size, True)).horizontalAdvance(title) > r.width() - 16:
             size -= 1
         self.text(p, QRectF(r.x() + 9, r.y() + 8, r.width() - 12, self.fs(20)), title,
-                  font(size, True), TEBESIR)
+                  font(size, True), CHALK)
         self.text(p, QRectF(r.x() + 9, r.y() + 8 + self.fs(20), r.width() - 14, self.fs(18)),
-                  "+ Not ekle", font(self.fs(12)), TEBESIR, alpha=.8)
+                  "+ Add note", font(self.fs(12)), CHALK, alpha=.8)
         if empty:
             p.setFont(font(self.fs(13)))
-            p.setPen(QColor(TEBESIR))
+            p.setPen(QColor(CHALK))
             p.drawText(r.adjusted(9, self.fs(60), -9, -8), Qt.TextWordWrap | Qt.AlignTop,
-                       "Bir post-it aç, her satıra bir iş yaz; sonra satırı "
-                       "istediğin güne sürükle.")
+                       "Add a note, one task per line; then drag a line "
+                       "to any day.")
 
     @staticmethod
     def torn_path(r, bottom=True):
-        """Üstü (ve istenirse altı) yırtık kâğıt şekli."""
+        """Paper shape torn at the top (and optionally the bottom)."""
         path, step, k = QPainterPath(QPointF(r.x(), r.y() + 2)), 6, 0
         x = r.x()
         while x < r.right():
@@ -1218,13 +1222,13 @@ class Board(QWidget):
     def paint_sheet(self, p, n, r, col):
         box, th, rh = self.fs(14), self.fs(18), self.fs(17)
         tf = font(self.fs(14), True)
-        p.setPen(QColor(MUREKKEP))
+        p.setPen(QColor(INK))
         p.setFont(tf)
         y = r.y() + 11
         if n.topic:
             self.paint_topic(p, n, r.x() + 9, y - 2, r.width() - 18 - box)
             y += self.topic_height(n)
-            p.setPen(QColor(MUREKKEP))
+            p.setPen(QColor(INK))
             p.setFont(tf)
         for line in wrap(n.title, tf, r.width() - 18 - box, 3):
             p.drawText(QRectF(r.x() + 9, y, r.width() - 16, th),
@@ -1234,9 +1238,9 @@ class Board(QWidget):
         for m, i, rect in self.pieces:
             if m is not n:
                 continue
-            if self.source == (n, i):            # yırtılan yer boş görünsün
+            if self.source == (n, i):            # leave the torn spot empty
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor(PANO))
+                p.setBrush(QColor(BOARD_BG))
                 p.drawPath(self.torn_path(rect))
                 continue
             if self.hover in (("piece", (n, i)), ("rowtick", (n, i))):
@@ -1244,7 +1248,7 @@ class Board(QWidget):
             p.setPen(QPen(QColor(0, 0, 0, 105), 1, Qt.DashLine))
             p.drawLine(rect.topLeft(), rect.topRight())
             draw_box(p, self.row_box(rect), False, self.hover == ("rowtick", (n, i)))
-            p.setPen(QColor(MUREKKEP))
+            p.setPen(QColor(INK))
             f = font(self.fs(13))
             p.setFont(f)
             x = r.x() + 13 + box
@@ -1253,8 +1257,8 @@ class Board(QWidget):
                            Qt.AlignVCenter | Qt.TextSingleLine, line)
 
     def paint_note(self, p, n, r, style):
-        col = QColor(RENKLER[n.color][1])
-        if n.done and self.view != "biten":
+        col = QColor(COLORS[n.color][1])
+        if n.done and self.view != "done":
             self.paint_crumpled(p, n, r, style)
             return
         p.setPen(Qt.NoPen)
@@ -1264,18 +1268,18 @@ class Board(QWidget):
             f = font(self.fs(11), True)
             one = self.fs(STRIP)
             width = r.width() - 9
-            if n is self.hover_note and not self.drag:      # tik kutusuna yer aç
+            if n is self.hover_note and not self.drag:      # make room for the tick box
                 width -= self.fs(13)
             if r.height() > one:
                 line = self.fs(14)
                 for k, s in enumerate(wrap(n.title, f, width, 2)):
                     self.text(p, QRectF(r.x() + 5, r.y() + (one - line) / 2 + k * line,
-                                        r.width() - 8, line), s, f, MUREKKEP)
+                                        r.width() - 8, line), s, f, INK)
             else:
                 s = QFontMetricsF(f).elidedText(n.title, Qt.ElideRight, width)
-                self.text(p, r.adjusted(5, 0, -4, 0), s, f, MUREKKEP)
+                self.text(p, r.adjusted(5, 0, -4, 0), s, f, INK)
             return
-        paper = QLinearGradient(r.topLeft(), r.bottomRight())   # ışık sol üstten
+        paper = QLinearGradient(r.topLeft(), r.bottomRight())   # light from the top left
         paper.setColorAt(0, col.lighter(108))
         paper.setColorAt(1, col.darker(105))
         if n.torn:
@@ -1285,21 +1289,21 @@ class Board(QWidget):
             p.setBrush(paper)
             p.drawPath(shape)
         else:
-            for d, a in ((5, 14), (3.5, 22), (2, 34)):       # yumuşak gölge
+            for d, a in ((5, 14), (3.5, 22), (2, 34)):       # soft shadow
                 p.setBrush(QColor(0, 0, 0, a))
                 p.drawRoundedRect(r.adjusted(d * .4, d * .8, d * .4, d), 2, 2)
             p.setBrush(paper)
             p.drawRect(r)
-            p.setBrush(QColor(0, 0, 0, 16))      # yapışkan şerit
+            p.setBrush(QColor(0, 0, 0, 16))      # sticky strip
             p.drawRect(QRectF(r.x(), r.y(), r.width(), 6))
         if style == "sheet":
             self.paint_sheet(p, n, r, col)
             return
-        p.setPen(QColor(MUREKKEP))
+        p.setPen(QColor(INK))
         x, y, w = r.x() + 9, r.y() + 11, r.width() - 18
         room = r.bottom() - 4
         big = style == "big"
-        badge = big and self.view == "hafta" and n.comments and n is not self.drag
+        badge = big and self.view == "week" and n.comments and n is not self.drag
         if badge:
             room -= self.fs(16)
         if n.topic:
@@ -1325,12 +1329,12 @@ class Board(QWidget):
             self.paint_badge(p, r, len(n.comments))
 
     def paint_crumpled(self, p, n, r, style):
-        """Biten iş: buruşturulup düzeltilmiş kâğıt, başlığı kalemle karalanmış."""
-        rnd = random.Random(n.id)      # her çizimde aynı kırışıklar
+        """Finished work: crumpled and flattened paper, title scribbled out."""
+        rnd = random.Random(n.id)      # same creases on every repaint
         strip = style == "strip"
-        col = QColor(RENKLER[n.color][1]).darker(108)
+        col = QColor(COLORS[n.color][1]).darker(108)
         p.save()
-        if not strip:                  # hafif yamuk dursun
+        if not strip:                  # sit slightly askew
             c = r.center()
             p.translate(c)
             p.rotate(rnd.choice((-1, 1)) * rnd.uniform(.8, 1.8))
@@ -1362,7 +1366,7 @@ class Board(QWidget):
         p.setBrush(col)
         p.drawPath(shape)
 
-        # kırışıklar: düzensiz bir ağın her yüzü ışığı biraz farklı alır
+        # creases: each face of an irregular mesh catches the light differently
         p.save()
         p.setClipPath(shape, Qt.IntersectClip)
         cols = max(2, int(r.width() // (22 if strip else 34)))
@@ -1391,17 +1395,17 @@ class Board(QWidget):
                     p.setPen(Qt.NoPen)
                     p.setBrush(shade)
                     p.drawPath(polygon(list(tri)))
-                    if rnd.random() < .4:                # keskin kat izi
+                    if rnd.random() < .4:                # sharp fold line
                         p.setPen(QPen(QColor(0, 0, 0, 30), .8))
                         p.drawLine(tri[0], tri[1])
                         p.setPen(QPen(QColor(255, 255, 255, 120), .8))
                         p.drawLine(tri[0] + QPointF(1, 1), tri[1] + QPointF(1, 1))
         p.restore()
 
-        # başlık
+        # title
         one, lh = self.fs(STRIP), self.fs(14 if strip else 18)
         f = font(self.fs(11 if strip else 14 if style == "big" else 13), True)
-        badge = style == "big" and self.view == "hafta" and n.comments and n is not self.drag
+        badge = style == "big" and self.view == "week" and n.comments and n is not self.drag
         if strip:
             width = r.width() - 9
             if n is self.hover_note and not self.drag:
@@ -1418,10 +1422,10 @@ class Board(QWidget):
             x, y = r.x() + 10, r.y() + max(3, (room - len(lines) * lh) / 2)
         fm = QFontMetricsF(f)
         for k, s in enumerate(lines):
-            self.text(p, QRectF(x, y + k * lh, width + 3, lh), s, f, MUREKKEP, alpha=.68)
+            self.text(p, QRectF(x, y + k * lh, width + 3, lh), s, f, INK, alpha=.68)
 
-        # kalem darbesi: her satırın üstünden iki kez, elle çizilmiş gibi
-        ink = QColor(KALEM)
+        # pen strokes: two passes over each line, as if by hand
+        ink = QColor(PEN)
         p.setBrush(Qt.NoBrush)
         for k, s in enumerate(lines):
             end = min(fm.horizontalAdvance(s), width)
@@ -1445,7 +1449,7 @@ class Board(QWidget):
         p.restore()
 
     def paint_badge(self, p, r, count):
-        """Yorum sayısı: küçük konuşma balonu."""
+        """Comment count: a small speech bubble."""
         f = font(self.fs(11), True)
         tw = QFontMetricsF(f).horizontalAdvance(str(count))
         bw, bh = self.fs(12), self.fs(9)
@@ -1458,24 +1462,24 @@ class Board(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(0, 0, 0, 120))
         p.drawPath(path.united(tail))
-        self.text(p, QRectF(x + bw + 3, y - 1, tw + 4, self.fs(15)), str(count), f, MUREKKEP)
+        self.text(p, QRectF(x + bw + 3, y - 1, tw + 4, self.fs(15)), str(count), f, INK)
 
-    # ---- not işlemleri
+    # ---- note actions
     def new_note(self, day=None):
-        """day=None: ayın yapılacaklar köşesine ekle."""
+        """day=None: add to the month's to-do corner."""
         self.commit_all()
-        week = self.view == "hafta"
+        week = self.view == "week"
         key = day.isoformat() if day else self.pool_key
         n = Note(uuid.uuid4().hex[:12], "", key,
-                 self.store.settings.get("color", 0) % len(RENKLER))
-        if self.view == "gun":
+                 self.store.settings.get("color", 0) % len(COLORS))
+        if self.view == "day":
             bottom = [r.bottom() + 16 for _, _, _, _, r, _ in self.rows]
             self.editor.open(n, QRectF(self.paper.x() + 18,
                                        max(bottom, default=self.paper.y() + 18), 10, 10), True)
             return
         cell = self.cells[day] if day else self.pool
         x, y = cell.x() + (self.fs(136) if week and not day else 0), cell.y()
-        if bool(day) == week:       # alt alta dizilen yerler: son notun altına aç
+        if bool(day) == week:       # stacked areas: open below the last note
             y = max([r.bottom() + 7 for m, r, _, _ in self.placed if m.day == key]
                     + [y + self.fs(46 if day else 54)])
         self.editor.open(n, QRectF(x, y, 10, 10), True)
@@ -1487,19 +1491,19 @@ class Board(QWidget):
             self.editor.open(note, rect)
 
     def remember(self, message):
-        """Geri alınabilsin diye notların şu anki halini sakla."""
+        """Keep the current notes so the change can be undone."""
         self.before = (message, [replace(n, comments=list(n.comments))
                                  for n in self.store.notes])
         self.toast_timer.start()
 
     def delete_note(self, note):
-        self.remember("Not silindi.")
+        self.remember("Note deleted.")
         self.store.notes.remove(note)
         self.save()
         self.refresh()
 
     def forget(self):
-        """Sonradan başka bir şey değiştiyse eski hale dönmek onu da silerdi."""
+        """Something else changed since; restoring the old state would lose it."""
         if self.before:
             self.toast_timer.stop()
             self.before = None
@@ -1519,16 +1523,16 @@ class Board(QWidget):
         self.refresh()
 
     def tear(self, piece, key, before):
-        """Sürüklenen satırı asıl post-it'ten kopar, ayrı not yap."""
+        """Tear the dragged row off its note and make it a note of its own."""
         parent, i = self.source
-        self.remember("Parça yırtıldı.")
+        self.remember("Row torn off.")
         piece.topic = parent.topic or parent.title
         rows = parent.text.split("\n")
         del rows[i]
         parent.text = "\n".join(rows).strip()
         self.store.put(piece, key, before)
 
-    # ---- tik
+    # ---- tick
     def toggle(self, note):
         if note.done:
             self.uncomplete(note)
@@ -1537,15 +1541,15 @@ class Board(QWidget):
         self.setFocus()
 
     def complete(self, note):
-        self.remember("Tamamlandı.")
+        self.remember("Completed.")
         note.done, note.done_at = True, datetime.now().isoformat(timespec="seconds")
         self.hover = self.hover_note = None
         self.save()
         self.refresh()
 
     def complete_row(self, parent, i):
-        """Köşedeki tek satırı yırt, bitmiş ayrı bir not yap."""
-        self.remember("Tamamlandı.")
+        """Tear one row off the corner note as a finished note."""
+        self.remember("Completed.")
         rows = parent.text.split("\n")
         piece = Note(uuid.uuid4().hex[:12], rows.pop(i).strip(), parent.day, parent.color,
                      True, True, datetime.now().isoformat(timespec="seconds"),
@@ -1558,12 +1562,12 @@ class Board(QWidget):
         self.refresh()
 
     def uncomplete(self, note):
-        self.remember("Tik kaldırıldı.")
+        self.remember("Unticked.")
         note.done, note.done_at = False, ""
         parent = next((n for n in self.store.notes if note.origin and n.id == note.origin
                        and n.day == note.day and not n.done), None)
         if parent and not note.comments and "\n" not in note.text:
-            rows = parent.text.split("\n")             # satır eski yerine dönsün
+            rows = parent.text.split("\n")             # the row returns to its old place
             rows.insert(max(1, min(note.origin_line, len(rows))), note.text)
             parent.text = "\n".join(rows)
             self.store.notes.remove(note)
@@ -1571,7 +1575,7 @@ class Board(QWidget):
         self.save()
         self.refresh()
 
-    # ---- yorum satırları
+    # ---- comment lines
     def open_line(self, note, index, new):
         self.commit_line()
         index = min(index, len(note.comments))
@@ -1586,7 +1590,7 @@ class Board(QWidget):
         below = rect.top() + self.fs(26) - self.body_clip.bottom()
         above = self.body_clip.top() - rect.top()
         if below > 0 or above > 0:
-            self.scroll["gun"] = max(0, self.scroll.get("gun", 0)
+            self.scroll["day"] = max(0, self.scroll.get("day", 0)
                                      + (below + self.fs(26) if below > 0 else -above))
             self.relayout()
         self.activateWindow()
@@ -1594,7 +1598,7 @@ class Board(QWidget):
         self.update()
 
     def line_rect(self):
-        if not self.line or self.view != "gun":
+        if not self.line or self.view != "day":
             return None
         note, index, new = self.line
         return next((r for n, i, is_new, blank, r, _ in self.rows
@@ -1615,7 +1619,7 @@ class Board(QWidget):
         self.comment.raise_()
 
     def sync_line(self):
-        """Yazılan yorumu nota aktar ve kaydet (kutuyu kapatmadan)."""
+        """Copy the typed comment into the note and save, keeping the box open."""
         if not self.line:
             return
         note, index, new = self.line
@@ -1635,8 +1639,8 @@ class Board(QWidget):
             return
         self.sync_line()
         note, index, new = self.line
-        if not new and not self.comment.text().strip():     # silinen satır
-            self.remember("Yorum silindi.")
+        if not new and not self.comment.text().strip():     # emptied line
+            self.remember("Comment deleted.")
             del note.comments[index]
             self.save()
         self.line = None
@@ -1644,7 +1648,7 @@ class Board(QWidget):
         self.refresh()
 
     def next_line(self):
-        """Enter: kaydet, altına yeni satır aç."""
+        """Enter: save and open a new line below."""
         if not self.line:
             return
         note, index, _ = self.line
@@ -1662,7 +1666,7 @@ class Board(QWidget):
         self.save()
         self.refresh()
 
-    # ---- fare
+    # ---- mouse
     def edges(self, pos):
         e = Qt.Edges()
         if self.store.settings.get("locked"):
@@ -1674,15 +1678,15 @@ class Board(QWidget):
         return e
 
     def drop_target(self):
-        """((yer,), çizgi, önüne_konacak_not) - bırakılamazsa boş."""
+        """((place,), line, note_to_insert_before) - empty if it can't be dropped."""
         pos = self.drag_pos
         if self.source and any(m is self.source[0] and r.contains(pos)
                                for m, r, _, _ in self.placed):
-            return (), None, None          # kendi kâğıdına geri bırakıldı
-        if self.view == "biten":
+            return (), None, None          # dropped back onto its own paper
+        if self.view == "done":
             return (), None, None
         areas = [(d.isoformat(), c) for d, c in self.cells.items()]
-        if self.view == "gun":
+        if self.view == "day":
             areas = [(self.anchor.isoformat(), self.paper)]
         areas.append((self.pool_key, self.pool))
         for d, cell in areas:
@@ -1690,12 +1694,12 @@ class Board(QWidget):
                 continue
             inside = [(n, r) for n, r, _, _ in self.placed
                       if n is not self.drag and n.day == d]
-            sideways = self.view == "hafta" and d == self.pool_key
+            sideways = self.view == "week" and d == self.pool_key
             for n, r in inside:
                 if sideways and pos.x() < r.center().x():
                     return (d,), (QPointF(r.x() - 3, r.y()), QPointF(r.x() - 3, r.bottom())), n
                 if not sideways and pos.y() < r.center().y():
-                    y = r.y() - (1 if self.view == "ay" and len(d) > 7 else 4)
+                    y = r.y() - (1 if self.view == "month" and len(d) > 7 else 4)
                     return (d,), (QPointF(r.x(), y), QPointF(r.right(), y)), n
             return (d,), None, None
         return (), None, None
@@ -1719,7 +1723,7 @@ class Board(QWidget):
                 elif not self.store.settings.get("locked"):
                     self.windowHandle().startSystemMove()
             return
-        # Not yazarken boş yere tıklamak sadece kapatır, yeni not açmaz.
+        # A click on empty space while typing only closes; it opens no new note.
         if editing and kind in ("day", "pool", "paper"):
             return
         self.press = (pos, kind, arg)
@@ -1738,7 +1742,7 @@ class Board(QWidget):
             return
         if self.press:
             start, kind, arg = self.press
-            if (kind in ("note", "piece") and self.view != "biten" and
+            if (kind in ("note", "piece") and self.view != "done" and
                     (pos - start).manhattanLength() > QApplication.startDragDistance()):
                 self.drag_pos = pos
                 if kind == "piece":
@@ -1767,16 +1771,16 @@ class Board(QWidget):
             shape = Qt.ArrowCursor
         self.setCursor(shape)
         tip = ""
-        if kind == "note" and self.view == "ay" and len(arg.day) > 7:
+        if kind == "note" and self.view == "month" and len(arg.day) > 7:
             tip = f"{arg.topic}\n{arg.text}" if arg.topic else arg.text
         elif kind == "open":
-            tip = "Bu günün sayfasını aç"
+            tip = "Open this day's page"
         elif kind == "tick":
-            tip = "Tiki kaldır" if arg.done else "Tamamlandı"
+            tip = "Untick" if arg.done else "Done"
         elif kind == "rowtick":
-            tip = "Tamamlandı"
+            tip = "Done"
         elif kind == "menu":
-            tip = "Menü"
+            tip = "Menu"
         self.setToolTip(tip)
         hover = ((kind, arg) if kind in ("day", "pool", "piece", "go", "view", "menu",
                                          "open", "line", "tick", "rowtick") else None)
@@ -1822,7 +1826,7 @@ class Board(QWidget):
         elif kind in ("day", "paper"):
             self.new_note(arg)
         elif kind == "open":
-            self.set_view("gun", arg)
+            self.set_view("day", arg)
         elif kind == "tick":
             self.toggle(arg)
         elif kind == "rowtick":
@@ -1838,7 +1842,7 @@ class Board(QWidget):
         elif kind == "view":
             self.set_view(arg)
         elif kind == "more":
-            self.set_view("hafta", arg[0])
+            self.set_view("week", arg[0])
         elif kind == "menu":
             self.main_menu().exec(self.mapToGlobal((rect.bottomLeft() * self.z).toPoint()))
 
@@ -1850,11 +1854,11 @@ class Board(QWidget):
         self.commit_all()
         dy = e.angleDelta().y() or e.angleDelta().x()
         pos = e.position() / self.z
-        if self.view in ("gun", "biten"):
+        if self.view in ("day", "done"):
             key = self.view
         elif self.pool.contains(pos):
             key = None
-        elif self.view == "ay":
+        elif self.view == "month":
             if abs(dy) >= 120:
                 self.go(-1 if dy > 0 else 1)
             return
@@ -1876,24 +1880,24 @@ class Board(QWidget):
             self.main_menu().exec(e.globalPos())
             return
         m = QMenu(self)
-        m.addAction("Düzenle", lambda: self.edit_note(note))
-        colors = m.addMenu("Renk")
-        for i, (name, col) in enumerate(RENKLER):
+        m.addAction("Edit", lambda: self.edit_note(note))
+        colors = m.addMenu("Color")
+        for i, (name, col) in enumerate(COLORS):
             pm = QPixmap(14, 14)
             pm.fill(QColor(col))
             colors.addAction(QIcon(pm), name, lambda i=i: self.set_note(note, color=i))
         if len(note.day) > 7:
-            m.addAction("Ayın yapılacaklarına taşı",
+            m.addAction("Move to month to-do",
                         lambda: self.set_note(note, day=note.day[:7]))
         else:
             later = date.fromisoformat(note.day + "-28") + timedelta(days=4)
-            m.addAction(f"Sonraki aya taşı ({AYLAR[later.month - 1]})",
+            m.addAction(f"Move to next month ({MONTHS[later.month - 1]})",
                         lambda: self.set_note(note, day=month_key(later)))
         m.addSeparator()
         m.addAction("Sil", lambda: self.delete_note(note))
         m.exec(e.globalPos())
 
-    # ---- menü
+    # ---- menu
     def main_menu(self):
         m = QMenu(self)
         self.fill_menu(m)
@@ -1902,28 +1906,28 @@ class Board(QWidget):
     def fill_menu(self, m):
         m.clear()
         if not self.isVisible():
-            m.addAction("Panoyu göster", self.show)
+            m.addAction("Show board", self.show)
         else:
-            m.addAction("Panoyu gizle", self.hide)
-        lock = m.addAction("Yerini ve boyutunu kilitle")
+            m.addAction("Hide board", self.hide)
+        lock = m.addAction("Lock position and size")
         lock.setCheckable(True)
         lock.setChecked(bool(self.store.settings.get("locked")))
         lock.toggled.connect(self.set_locked)
-        op = m.addMenu("Pano saydamlığı")
+        op = m.addMenu("Board opacity")
         group = QActionGroup(op)
-        for name, v in (("Dolu", 100), ("Az saydam", 92), ("Yarı saydam", 75), ("Çok saydam", 55)):
+        for name, v in (("Solid", 100), ("Slightly clear", 92), ("Half clear", 75), ("Very clear", 55)):
             a = QAction(name, op, checkable=True)
             a.setChecked(self.store.settings.get("opacity", 92) == v)
             a.triggered.connect(lambda _=False, v=v: self.set_opacity(v))
             group.addAction(a)
             op.addAction(a)
         if WINDOWS:
-            auto = m.addAction("Windows açılınca başlat")
+            auto = m.addAction("Start with Windows")
             auto.setCheckable(True)
             auto.setChecked(autostart())
             auto.toggled.connect(autostart)
         m.addSeparator()
-        m.addAction("Çıkış", QApplication.quit)
+        m.addAction("Exit", QApplication.quit)
 
     def set_locked(self, on):
         self.store.settings["locked"] = on
@@ -1934,9 +1938,9 @@ class Board(QWidget):
         self.save()
 
 
-# ---------------------------------------------------------------- uygulama
+# ---------------------------------------------------------------- application
 def launch_command():
-    """(program, argümanlar) - .exe yapılırsa da çalışır."""
+    """(program, arguments) - also works when packaged as an .exe."""
     if getattr(sys, "frozen", False):
         return sys.executable, []
     exe = Path(sys.executable)
@@ -1945,7 +1949,7 @@ def launch_command():
 
 
 def autostart(on=None):
-    """Windows ile başlatma ayarını okur (on=None) ya da değiştirir."""
+    """Read (on=None) or change the start-with-Windows setting."""
     reg = QSettings(r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run",
                     QSettings.NativeFormat)
     if on is None:
@@ -1967,23 +1971,47 @@ def restart():
     app.quit()
 
 
+def migrate(base):
+    """Carry notes and autostart over from the former name. False = don't start yet."""
+    old = base.parent / OLD_APP
+    if not (old / "notlar.json").exists() or (base / "notes.json").exists():
+        return True
+    lock = QLockFile(str(old / "calisiyor.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(100):
+        QMessageBox.information(None, APP, f"Please exit {OLD_APP} first (tray icon), "
+                                           f"then start {APP} again.")
+        return False
+    shutil.copy2(old / "notlar.json", base / "notes.json")
+    lock.unlock()
+    if WINDOWS:
+        reg = QSettings(r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run",
+                        QSettings.NativeFormat)
+        if reg.contains(OLD_APP):
+            reg.remove(OLD_APP)
+            autostart(True)
+        (Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
+         / "Masa Panosu.lnk").unlink(missing_ok=True)
+    return True
+
+
 def app_icon():
     pm = QPixmap(64, 64)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
     p.setPen(Qt.NoPen)
-    p.setBrush(QColor(PANO))
+    p.setBrush(QColor(BOARD_BG))
     p.drawRoundedRect(2, 2, 60, 60, 10, 10)
     for x, y, c in ((10, 11, 0), (35, 11, 2), (10, 35, 1)):
-        p.setBrush(QColor(RENKLER[c][1]))
+        p.setBrush(QColor(COLORS[c][1]))
         p.drawRect(x, y, 19, 19)
     p.end()
     return QIcon(pm)
 
 
 def main():
-    if "--otomatik" in sys.argv:       # kurulum bunu bir kez çağırır
+    if "--autostart" in sys.argv:       # the installer calls this once
         autostart(True)
         return 0
     app = QApplication(sys.argv)
@@ -1993,17 +2021,19 @@ def main():
     app.setFont(font(13))
     base = Path(os.environ.get("APPDATA") or Path.home() / ".local/share") / APP
     base.mkdir(parents=True, exist_ok=True)
-    app.lock = QLockFile(str(base / "calisiyor.lock"))
+    app.lock = QLockFile(str(base / "running.lock"))
     app.lock.setStaleLockTime(0)
-    if not app.lock.tryLock(1500):     # zaten açık: gizliyse göstermesini iste
+    if not app.lock.tryLock(1500):     # already running: ask it to show itself if hidden
         call = QLocalSocket()
         call.connectToServer(APP)
         call.waitForConnected(1000)
         return 0
+    if not migrate(base):
+        return 0
     board = Board(Store(base))
     app.aboutToQuit.connect(board.shutdown)
     tray = QSystemTrayIcon(app.windowIcon(), app)
-    tray.setToolTip("Masa Panosu")
+    tray.setToolTip("Stickboard")
     menu = QMenu()
     menu.aboutToShow.connect(lambda: board.fill_menu(menu))
     board.fill_menu(menu)

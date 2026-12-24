@@ -2,7 +2,7 @@
 !.gitignore
 !.github/
 !.github/**
-!masa_panosu.pyw
+!stickboard.pyw
 !requirements.txt
-!kur.bat
+!install.bat
 !README.md
