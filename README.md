@@ -1,5 +1,7 @@
 # Stickboard
 
+**[⬇ Download for Windows](https://github.com/ekarakus7/stickboard/releases/latest/download/Stickboard-Windows.zip)** (no Python needed; do not use "Code → Download ZIP", that is only the source code)
+
 A daily / weekly / monthly sticky note board that lives on your Windows desktop.
 
 - **Day, Week, Month and Done** views of the same notes

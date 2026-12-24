@@ -2,7 +2,12 @@
 rem Stickboard installer
 set "TARGET=%LOCALAPPDATA%\Programs\Stickboard"
 if not exist "%~dp0Stickboard\Stickboard.exe" (
-  echo Please extract the zip file first, then run install.bat from the extracted folder.
+  echo Stickboard.exe was not found next to install.bat.
+  echo.
+  echo If you used "Code - Download ZIP" on GitHub, that is only the source code. Get the app here:
+  echo https://github.com/ekarakus7/stickboard/releases/latest/download/Stickboard-Windows.zip
+  echo.
+  echo If you already have Stickboard-Windows.zip, choose "Extract All" first.
   pause
   exit /b 1
 )
