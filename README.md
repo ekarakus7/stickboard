@@ -5,10 +5,13 @@
 A daily / weekly / monthly sticky note board that lives on your Windows desktop.
 
 - **Day, Week, Month and Done** views of the same notes
+- **Important days** (holidays, birthdays, anniversaries, ...) in colour categories you can
+  rename, recolour and hide; shown as banners and listed with a countdown in the **Dates** view
+- One-click Turkish public holidays
 - Drag notes between days; tear single rows off a monthly to-do note
 - A torn row keeps the title of the note it came from
 - Comment lines next to each note on the day page
-- Everything scales as you resize the board
+- A larger board shows more; ready-made **board sizes** and four **text sizes** in the menu
 
 ## Install (Windows 10/11)
 

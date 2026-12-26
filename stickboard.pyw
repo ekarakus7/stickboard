@@ -4,6 +4,9 @@
 All notes are kept in a single list; the Day, Week, Month and Done views draw that
 same list differently, so they are always consistent with each other.
 
+Important days (holidays, birthdays, ...) are a second list with colour categories.
+They are not tasks: they show as banners on their dates and in the Dates view.
+
 Power use: no animation. The screen is repainted only when something changes,
 and once a minute it checks whether the date has changed.
 """
@@ -18,7 +21,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtCore import (QEvent, QLockFile, QPoint, QPointF, QProcess, QRect,
+from PySide6.QtCore import (QDate, QEvent, QLocale, QLockFile, QPoint, QPointF, QProcess, QRect,
                             QRectF, QSettings, Qt, QTimer)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontMetricsF,
                            QIcon, QKeySequence, QLinearGradient, QPainter,
@@ -26,9 +29,12 @@ from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QFontMetricsF,
                            QPixmap,
                            QShortcut, QSyntaxHighlighter, QTextCharFormat,
                            QTextLayout, QTextOption)
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QMenu,
-                               QLineEdit, QMessageBox, QPlainTextEdit, QSystemTrayIcon,
-                               QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
+                               QDateEdit, QDialog, QDialogButtonBox, QFormLayout,
+                               QFrame, QHBoxLayout, QInputDialog, QLineEdit, QListWidget,
+                               QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit,
+                               QPushButton, QSpinBox, QSystemTrayIcon, QToolButton,
+                               QVBoxLayout, QWidget)
 
 APP = "Stickboard"
 OLD_APP = "MasaPanosu"        # former name; its notes are carried over
@@ -52,7 +58,24 @@ PEN = "#1D3A8F"          # ballpoint pen that scribbles out finished work
 HEADER, SHELF, PAD, EDGE = 50, 84, 12, 7
 POOL = 196                # width of the "to-do" corner in month view
 STRIP, STRIP_GAP = 17, 2
-VIEWS = ("day", "week", "month", "done")
+VIEWS = ("day", "week", "month", "done", "dates")
+MIN_W, MIN_H = 600, 400
+TEXT_SIZES = (("Small", .88), ("Normal", 1.0), ("Large", 1.18), ("Extra large", 1.4))
+BOARD_SIZES = (("Compact", 700, 450), ("Standard", 900, 600), ("Large", 1280, 800),
+               ("Half screen", .5, 1.0), ("Full screen", 1.0, 1.0))
+
+# (id, name, colour) of the categories a new board starts with
+CATEGORIES = [("holiday", "Holiday", "#D9443A"), ("birthday", "Birthday", "#D4568C"),
+              ("anniversary", "Anniversary", "#8463C9"), ("special", "Special day", "#2F86C5"),
+              ("important", "Important", "#D9861C")]
+
+# Turkish public holidays: (month, day, name) repeat every year ...
+TR_FIXED = [(1, 1, "Yılbaşı"), (4, 23, "Ulusal Egemenlik ve Çocuk Bayramı"),
+            (5, 1, "Emek ve Dayanışma Günü"), (5, 19, "Gençlik ve Spor Bayramı"),
+            (7, 15, "Demokrasi ve Millî Birlik Günü"), (8, 30, "Zafer Bayramı"),
+            (10, 29, "Cumhuriyet Bayramı")]
+# ... religious ones move: (first day, number of days, name)
+TR_MOVING = [("2027-03-09", 3, "Ramazan Bayramı"), ("2027-05-16", 4, "Kurban Bayramı")]
 
 
 def monday(d):
@@ -95,14 +118,55 @@ class Note:
         return parts[1].strip() if len(parts) > 1 else ""
 
 
+@dataclass(eq=False)
+class Category:
+    id: str
+    name: str
+    color: str
+    hidden: bool = False
+
+
+@dataclass(eq=False)
+class Event:
+    """An important day. Not a task: it can't be ticked off."""
+    id: str
+    title: str
+    start: str            # "2027-03-09"
+    category: str
+    days: int = 1
+    yearly: bool = False
+
+    def start_in(self, year):
+        first = date.fromisoformat(self.start)
+        if not self.yearly:
+            return first
+        try:
+            return first.replace(year=year)
+        except ValueError:                  # 29 February in an ordinary year
+            return date(year, 2, 28)
+
+    def covers(self, d):
+        years = (d.year - 1, d.year) if self.yearly else (d.year,)
+        return any(0 <= (d - self.start_in(max(y, 1))).days < self.days for y in years)
+
+    def next_start(self, today):
+        """First day of the current or next occurrence; None if it is all in the past."""
+        for y in ((today.year - 1, today.year, today.year + 1) if self.yearly else (today.year,)):
+            first = self.start_in(y)
+            if (today - first).days < self.days:
+                return first
+        return None
+
+
 class Store:
-    """Keeps notes and settings in a single JSON file."""
+    """Keeps notes, important days and settings in a single JSON file."""
 
     def __init__(self, folder):
         self.path = Path(folder) / "notes.json"
         self.backup = Path(folder) / "notes.backup.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.notes, self.settings = [], {}
+        self.notes, self.settings, self.events = [], {}, []
+        self.categories = [Category(*c) for c in CATEGORIES]
         for p in (self.path, self.backup):
             if not p.exists():
                 continue
@@ -123,6 +187,7 @@ class Store:
                     n.origin_line = int(n.origin_line)
                     n.topic = str(n.topic or "")
                 self.notes, self.settings = notes, dict(raw.get("settings", {}))
+                self.load_events(raw)
                 break
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 # Don't delete a broken file, set it aside; then try the backup.
@@ -131,8 +196,62 @@ class Store:
                 except OSError:
                     pass
 
+    def load_events(self, raw):
+        """A bad entry is skipped; it must never cost the user their notes."""
+        cats, events = [], []
+        for c in raw.get("categories", []):
+            try:
+                if QColor(c["color"]).isValid():
+                    cats.append(Category(str(c["id"]), str(c["name"]), c["color"],
+                                         bool(c.get("hidden"))))
+            except (KeyError, TypeError, AttributeError):
+                pass
+        self.categories = cats or self.categories
+        for e in raw.get("events", []):
+            try:
+                date.fromisoformat(e["start"])
+                events.append(Event(str(e["id"]), str(e["title"]), e["start"],
+                                    str(e.get("category", "")),
+                                    max(1, min(60, int(e.get("days", 1)))),
+                                    bool(e.get("yearly"))))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                pass
+        self.events = events
+
+    def category(self, event):
+        return next((c for c in self.categories if c.id == event.category),
+                    self.categories[0])
+
+    def events_on(self, d):
+        return sorted((e for e in self.events
+                       if not self.category(e).hidden and e.covers(d)),
+                      key=lambda e: (self.categories.index(self.category(e)), e.title))
+
+    def upcoming(self, today):
+        """[(first day, event)] of everything still ahead, nearest first."""
+        found = [(e.next_start(today), e) for e in self.events
+                 if not self.category(e).hidden]
+        return sorted((f for f in found if f[0]), key=lambda f: (f[0], f[1].title))
+
+    def add_turkish_holidays(self, year):
+        """Adds the ones that are missing; returns how many."""
+        cat = next((c for c in self.categories if c.id == "holiday"), self.categories[0])
+        cat.hidden = False
+        wanted = [(f"{year}-{m:02d}-{d:02d}", 1, name, True) for m, d, name in TR_FIXED]
+        wanted += [(start, days, name, False) for start, days, name in TR_MOVING]
+        have = {(e.title, e.start if not e.yearly else e.start[5:]) for e in self.events}
+        added = 0
+        for start, days, name, yearly in wanted:
+            if (name, start[5:] if yearly else start) not in have:
+                self.events.append(Event(uuid.uuid4().hex[:12], name, start, cat.id,
+                                         days, yearly))
+                added += 1
+        return added
+
     def save(self):
-        data = {"notes": [asdict(n) for n in self.notes], "settings": self.settings}
+        data = {"notes": [asdict(n) for n in self.notes], "settings": self.settings,
+                "events": [asdict(e) for e in self.events],
+                "categories": [asdict(c) for c in self.categories]}
         tmp = self.path.with_suffix(".tmp")
         try:
             with open(tmp, "w", encoding="utf-8") as f:
@@ -451,6 +570,164 @@ class CommentLine(QLineEdit):
             self.board.sync_line()
 
 
+# ---------------------------------------------------------------- important days
+def swatch(color):
+    pm = QPixmap(14, 14)
+    pm.fill(QColor(color))
+    return QIcon(pm)
+
+
+def on_color(color):
+    """Text colour that stays readable on a category colour."""
+    c = QColor(color)
+    light = .299 * c.red() + .587 * c.green() + .114 * c.blue()
+    return INK if light > 160 else "#FFFFFF"
+
+
+class EventDialog(QDialog):
+    def __init__(self, store, day, event=None):
+        super().__init__(None, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.store, self.entry, self.deleted = store, event, False
+        self.setWindowTitle("Edit important day" if event else "New important day")
+        self.setMinimumWidth(360)
+        form = QFormLayout(self)
+        self.title = QLineEdit(event.title if event else "")
+        self.title.setPlaceholderText("Mum's birthday")
+        form.addRow("Title", self.title)
+        first = date.fromisoformat(event.start) if event else day
+        self.date = QDateEdit(QDate(first.year, first.month, first.day))
+        self.date.setLocale(QLocale(QLocale.English))
+        self.date.setCalendarPopup(True)
+        self.date.setDisplayFormat("d MMMM yyyy")
+        form.addRow("Date", self.date)
+        self.days = QSpinBox()
+        self.days.setRange(1, 60)
+        self.days.setValue(event.days if event else 1)
+        form.addRow("Number of days", self.days)
+        self.category = QComboBox()
+        for c in store.categories:
+            self.category.addItem(swatch(c.color), c.name, c.id)
+        current = store.category(event).id if event else store.settings.get("category", "special")
+        self.category.setCurrentIndex(max(0, self.category.findData(current)))
+        form.addRow("Category", self.category)
+        self.yearly = QCheckBox("Repeats every year")
+        self.yearly.setChecked(event.yearly if event else current in ("birthday", "anniversary"))
+        form.addRow("", self.yearly)
+        if not event:
+            self.category.currentIndexChanged.connect(lambda _: self.yearly.setChecked(
+                self.category.currentData() in ("birthday", "anniversary")))
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        if event:
+            delete = buttons.addButton("Delete", QDialogButtonBox.DestructiveRole)
+            delete.clicked.connect(self.remove)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self.title.setFocus()
+
+    def remove(self):
+        if QMessageBox.question(self, APP, f"Delete “{self.entry.title}”?") == QMessageBox.Yes:
+            self.deleted = True
+            super().accept()
+
+    def accept(self):
+        if self.title.text().strip():
+            super().accept()
+        else:
+            self.title.setFocus()
+
+    def apply(self):
+        """Write the dialog back into the store."""
+        store = self.store
+        if self.deleted:
+            store.events.remove(self.entry)
+            return
+        e = self.entry or Event(uuid.uuid4().hex[:12], "", "", "")
+        d = self.date.date()
+        e.title = self.title.text().strip()
+        e.start = date(d.year(), d.month(), d.day()).isoformat()
+        e.days, e.yearly = self.days.value(), self.yearly.isChecked()
+        e.category = store.settings["category"] = self.category.currentData()
+        if not self.entry:
+            store.events.append(e)
+
+
+class CategoryDialog(QDialog):
+    """Name, colour and visibility of the categories. Changes apply at once."""
+
+    def __init__(self, store):
+        super().__init__(None, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.store = store
+        self.setWindowTitle("Categories")
+        self.setMinimumWidth(320)
+        box = QVBoxLayout(self)
+        self.list = QListWidget()
+        self.list.itemChanged.connect(self.ticked)
+        self.list.itemDoubleClicked.connect(lambda _: self.rename())
+        box.addWidget(self.list)
+        row = QHBoxLayout()
+        for label, fn in (("New…", self.add), ("Rename…", self.rename),
+                          ("Colour…", self.recolor), ("Delete", self.remove)):
+            b = QPushButton(label)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _=False, fn=fn: fn())
+            row.addWidget(b)
+        box.addLayout(row)
+        self.fill()
+
+    def fill(self, row=0):
+        self.list.blockSignals(True)
+        self.list.clear()
+        for c in self.store.categories:
+            item = QListWidgetItem(swatch(c.color), c.name)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked if c.hidden else Qt.Checked)
+            self.list.addItem(item)
+        self.list.blockSignals(False)
+        self.list.setCurrentRow(max(0, min(row, self.list.count() - 1)))
+
+    def current(self):
+        return self.store.categories[self.list.currentRow()]
+
+    def ticked(self, item):
+        self.store.categories[self.list.row(item)].hidden = item.checkState() != Qt.Checked
+
+    def add(self):
+        name, ok = QInputDialog.getText(self, APP, "Name of the new category:")
+        if ok and name.strip():
+            self.store.categories.append(Category(uuid.uuid4().hex[:8], name.strip(), "#2E9E8F"))
+            self.fill(len(self.store.categories) - 1)
+            self.recolor()
+
+    def rename(self):
+        c = self.current()
+        name, ok = QInputDialog.getText(self, APP, "Name:", text=c.name)
+        if ok and name.strip():
+            c.name = name.strip()
+            self.fill(self.list.currentRow())
+
+    def recolor(self):
+        c = self.current()
+        color = QColorDialog.getColor(QColor(c.color), self, "Category colour")
+        if color.isValid():
+            c.color = color.name()
+            self.fill(self.list.currentRow())
+
+    def remove(self):
+        cats, c = self.store.categories, self.current()
+        if len(cats) == 1:
+            return
+        rest = next(x for x in cats if x is not c)
+        if QMessageBox.question(self, APP, f"Delete “{c.name}”? Its days move to "
+                                f"“{rest.name}”.") != QMessageBox.Yes:
+            return
+        for e in self.store.events:
+            if e.category == c.id:
+                e.category = rest.id
+        cats.remove(c)
+        self.fill()
+
+
 # ---------------------------------------------------------------- board
 class Board(QWidget):
     def __init__(self, store):
@@ -459,7 +736,7 @@ class Board(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setWindowTitle("Stickboard")
-        self.setMinimumSize(760, 460)
+        self.setMinimumSize(MIN_W, MIN_H)
         self.store = store
         s = store.settings
         view = OLD_VIEWS.get(s.get("view"), s.get("view"))
@@ -505,12 +782,43 @@ class Board(QWidget):
         g = self.store.settings.get("geometry")
         if isinstance(g, list) and len(g) == 4:
             r = QRect(*[int(v) for v in g])
-            if any(s.availableGeometry().intersects(r.adjusted(60, 10, -60, -60))
-                   for s in QApplication.screens()):
-                self.setGeometry(r)
+            screen = next((s for s in QApplication.screens()
+                           if s.availableGeometry().intersects(r.adjusted(60, 10, -60, -60))), None)
+            if screen:                  # never larger than the screen it is on
+                self.setGeometry(self.fitted(r, screen.availableGeometry()))
                 return
         w, h = min(820, area.width() - 40), min(610, area.height() - 60)
         self.setGeometry(area.x() + (area.width() - w) // 2, area.y() + 30, w, h)
+
+    def fitted(self, r, area):
+        """The rectangle shrunk and moved so that all of it is on screen."""
+        w, h = min(r.width(), area.width()), min(r.height(), area.height())
+        return QRect(max(area.left(), min(r.x(), area.right() - w + 1)),
+                     max(area.top(), min(r.y(), area.bottom() - h + 1)), w, h)
+
+    def set_size(self, w, h):
+        """A ready-made size; fractions are parts of the screen."""
+        area = self.screen().availableGeometry()
+        w = int(area.width() * w) if w <= 1 else w
+        h = int(area.height() * h) if h <= 1 else h
+        # keep the edge nearest to the screen border where it is
+        x = (self.x() + self.width() - w
+             if self.geometry().center().x() > area.center().x() else self.x())
+        self.setGeometry(self.fitted(QRect(x, self.y(), w, h), area))
+
+    def set_text_size(self, value):
+        self.commit_all()
+        self.store.settings["scale"] = value
+        self.save()
+        self.refresh()
+
+    def zoom_for(self, width, height):
+        """A larger board shows more, and its text grows only a little."""
+        fit = min(width / 780, height / 480)
+        auto = min(1.3, 1 + .3 * (fit - 1)) if fit >= 1 else fit
+        chosen = auto * self.store.settings.get("scale", 1.0)
+        limit = min(width / 700, height / 420)     # the header must still fit
+        return max(.8, min(chosen, limit))
 
     def save_geometry(self):
         g = self.geometry()
@@ -605,6 +913,8 @@ class Board(QWidget):
     def go(self, step):
         self.commit_all()
         try:
+            if self.view == "dates":
+                return
             if step == 0:
                 self.anchor = self.today
             elif self.view == "day":
@@ -623,6 +933,8 @@ class Board(QWidget):
 
     def heading(self):
         a = self.anchor
+        if self.view == "dates":
+            return "Important days"
         if self.view == "day":
             return f"{DAYS[a.weekday()]}, {a.day} {MONTHS[a.month - 1]} {a.year}"
         if self.view == "month":
@@ -645,19 +957,19 @@ class Board(QWidget):
         self.rows, self.groups = [], []
         self.pool_key = month_key(self.anchor)
         self.pool = QRectF()
-        # Everything grows with the board; layout is done in unscaled units.
-        fit = min(self.width() / 780, self.height() / 480)
-        self.z = max(1.0, min(1.7, 1 + .75 * (fit - 1)))
+        # Layout is done in unscaled units.
+        self.z = self.zoom_for(self.width(), self.height())
+        self.banners, self.banner_room, self.agenda = [], {}, []
         W, H = self.width() / self.z, self.height() / self.z
         y, h = 11, 30
         x = W - PAD
         for w, kind, arg in ((38, "menu", None), (6, None, None),
-                             (66, "view", "done"), (48, "view", "month"),
+                             (52, "view", "dates"), (56, "view", "done"), (48, "view", "month"),
                              (52, "view", "week"), (42, "view", "day"), (10, None, None),
                              (28, "go", 1), (58, "go", 0), (28, "go", -1)):
             w = w if kind == "menu" else self.fs(w)
             x -= w
-            if kind:
+            if kind and not (kind == "go" and self.view == "dates"):
                 self.hits.append((QRectF(x, y, w, h), kind, arg))
         self.header_right = x
         body = QRectF(PAD, HEADER, W - 2 * PAD, H - HEADER - PAD)
@@ -665,6 +977,8 @@ class Board(QWidget):
             self.layout_day(body)
         elif self.view == "done":
             self.layout_done(body)
+        elif self.view == "dates":
+            self.layout_dates(body)
         elif self.view == "week":
             shelf = self.fs(SHELF)
             self.pool = QRectF(PAD, H - shelf, W - 2 * PAD, shelf - PAD)
@@ -702,6 +1016,12 @@ class Board(QWidget):
         h = min(max(18 + t + (4 + b if b else 0), min(width * .82, 104 * self.k)), 236 * self.k)
         return h + extra
 
+    def banner(self, event, rect, clip, label=None):
+        self.banners.append((event, rect, clip, label or event.title))
+        vis = rect.intersected(clip)
+        if not vis.isEmpty():
+            self.hits.append((vis, "event", event))
+
     def layout_week(self, grid):
         gap, first = 5, monday(self.anchor)
         cw = (grid.width() - 6 * gap) / 7
@@ -712,7 +1032,13 @@ class Board(QWidget):
             self.cells[d] = cell
             self.hits.append((cell, "day", d))
             self.hits.append((QRectF(cell.x(), cell.y(), cw, head - 3), "open", d))
-            clip = cell.adjusted(0, head, 0, -4)
+            y, events, f = cell.y() + head, self.store.events_on(d), font(self.fs(12), True)
+            for e in events:
+                bh = self.fs(22) + self.fs(16) * (len(wrap(e.title, f, cw - 20, 2)) - 1)
+                self.banner(e, QRectF(cell.x() + 4, y, cw - 8, bh), cell)
+                y += bh + 3
+            room = self.banner_room[d] = y - cell.y() - head + (3 if events else 0)
+            clip = cell.adjusted(0, head + room, 0, -4)
             notes = self.store.shown(d.isoformat())
             hs = [self.note_height(n, cw - 10, True) for n in notes]
             limit = max(0, sum(hs) + 7 * len(hs) - clip.height())
@@ -757,8 +1083,15 @@ class Board(QWidget):
             self.hits.append((cell, "day", d))
             self.hits.append((QRectF(cell.x(), cell.y(), self.fs(32), head), "open", d))
             notes = self.store.shown(d.isoformat())
-            count, heights = self.strip_heights(notes, cw - 6, ch - head - 2)
-            y = cell.y() + head
+            events, y = self.store.events_on(d), cell.y() + head
+            for e in events[:2 if len(events) <= 2 else 1]:
+                self.banner(e, QRectF(cell.x() + 3, y, cw - 6, self.fs(15)), cell)
+                y += self.fs(15) + STRIP_GAP
+            if len(events) > 2:
+                self.hits.append((QRectF(cell.x() + 3, y, cw - 6, self.fs(15)), "moredays",
+                                  (d, len(events) - 1)))
+                y += self.fs(15) + STRIP_GAP
+            count, heights = self.strip_heights(notes, cw - 6, cell.bottom() - y - 2)
             for n, nh in zip(notes[:count], heights):
                 self.place(n, QRectF(cell.x() + 3, y, cw - 6, nh), cell, "strip")
                 y += nh + STRIP_GAP
@@ -769,16 +1102,19 @@ class Board(QWidget):
     def week_heights(self, first, rows, width, head, total):
         """Heights of the month rows. A busy week grows so titles fit."""
         even = [total / rows] * rows
-        if width < 84:
+        if width < 84 and not self.store.events:
             return even
         one, line, f = self.fs(STRIP), self.fs(14), font(self.fs(11), True)
         need = []
         for r in range(rows):
             tallest = 0
             for i in range(7):
-                notes = self.store.shown((first + timedelta(days=r * 7 + i)).isoformat())
-                tallest = max(tallest, sum(
-                    one + STRIP_GAP + (line if len(wrap(n.title, f, width - 9, 2)) > 1 else 0)
+                d = first + timedelta(days=r * 7 + i)
+                notes = self.store.shown(d.isoformat())
+                banners = min(2, len(self.store.events_on(d))) * (self.fs(15) + STRIP_GAP)
+                tallest = max(tallest, banners + sum(
+                    one + STRIP_GAP + (line if width >= 84 and
+                                       len(wrap(n.title, f, width - 9, 2)) > 1 else 0)
                     for n in notes))
             need.append(head + 2 + tallest)
         floor = total / rows * .75                # an empty week shrinks at most this far
@@ -846,8 +1182,18 @@ class Board(QWidget):
     def layout_day(self, paper):
         """Day page: notes on the left, ruled comment lines beside them."""
         self.paper = paper
-        clip = self.body_clip = paper.adjusted(2, 6, -2, -6)
         self.hits.append((paper, "paper", self.anchor))
+        x, y, bh, f = paper.x() + 18, paper.y() + 10, self.fs(26), font(self.fs(12), True)
+        events = self.store.events_on(self.anchor)
+        for e in events:                          # important days on top of the page
+            label = f"{self.store.category(e).name}  ·  {e.title}"
+            w = min(QFontMetricsF(f).horizontalAdvance(label) + 26, paper.width() - 36)
+            if x + w > paper.right() - 18 and x > paper.x() + 18:
+                x, y = paper.x() + 18, y + bh + 6
+            self.banner(e, QRectF(x, y, w, bh), paper, label)
+            x += w + 8
+        top = y + bh + 4 - paper.y() if events else 6
+        clip = self.body_clip = paper.adjusted(2, top, -2, -6)
         nw = max(170 * self.k, min(paper.width() * .27, 270 * self.k))
         lx = paper.x() + 18 + nw + 22
         lw = paper.right() - 18 - lx
@@ -924,6 +1270,115 @@ class Board(QWidget):
                 ry += rh + gap
             y += height + 24
 
+    def layout_dates(self, body):
+        """Category filters on top, then everything ahead in date order."""
+        f, h = font(self.fs(12), True), self.fs(28)
+        x, y = body.x(), body.y()
+        chips = [("filter", c, c.name) for c in self.store.categories]
+        chips += [("newdate", None, "+ Add date"), ("cats", None, "Edit categories")]
+        self.chips = []
+        for kind, arg, label in chips:
+            w = QFontMetricsF(f).horizontalAdvance(label) + (36 if kind == "filter" else 24)
+            if x + w > body.right() and x > body.x():
+                x, y = body.x(), y + h + 6
+            rect = QRectF(x, y, w, h)
+            self.chips.append((kind, arg, label, rect))
+            self.hits.append((rect, kind, arg))
+            x += w + 6
+        clip = self.body_clip = body.adjusted(0, y + h + 10 - body.y(), 0, 0)
+        rows, total, month = [], 0, None
+        for first, e in self.store.upcoming(self.today):
+            key = (first.year, first.month)
+            if key != month:
+                month = key
+                rows.append((total, self.fs(30), first, None))
+                total += self.fs(30)
+            rows.append((total, self.fs(44), first, e))
+            total += self.fs(44) + 5
+        limit = max(0, total - clip.height())
+        off = self.scroll["dates"] = min(self.scroll.get("dates", 0), limit)
+        for dy, rh, first, e in rows:
+            rect = QRectF(body.x(), clip.y() + dy - off, min(body.width(), self.fs(860)), rh)
+            self.agenda.append((rect, first, e))
+            vis = rect.intersected(clip)
+            if e and not vis.isEmpty():
+                self.hits.append((vis, "event", e))
+
+    def paint_dates(self, p):
+        for kind, arg, label, r in self.chips:
+            over = self.hover == (kind, arg)
+            p.setPen(Qt.NoPen)
+            if kind == "filter":
+                p.setBrush(QColor(255, 255, 255, 60 if over else 16 if arg.hidden else 34))
+                p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+                dot = QRectF(r.x() + 10, r.center().y() - 5, 10, 10)
+                p.setPen(QPen(QColor(arg.color), 2))
+                p.setBrush(Qt.NoBrush if arg.hidden else QColor(arg.color))
+                p.drawEllipse(dot)
+                self.text(p, r.adjusted(26, 0, -6, 0), label, font(self.fs(12), True), CHALK,
+                          alpha=.45 if arg.hidden else 1.0)
+            else:
+                p.setBrush(QColor(CHALK) if kind == "newdate" else QColor(255, 255, 255, 60 if over else 30))
+                p.drawRoundedRect(r, 6, 6)
+                self.text(p, r, label, font(self.fs(12), True),
+                          BOARD_BG if kind == "newdate" else CHALK, Qt.AlignCenter)
+        if not self.agenda:
+            self.text(p, self.body_clip,
+                      "Nothing ahead. Add a birthday, a holiday or any day that matters.",
+                      font(self.fs(14)), CHALK, Qt.AlignCenter, .8)
+            return
+        p.save()
+        p.setClipRect(self.body_clip)
+        for r, first, e in self.agenda:
+            if not e:
+                self.text(p, r.adjusted(4, 6, 0, 0), f"{MONTHS[first.month - 1]} {first.year}",
+                          font(self.fs(13), True), "#FFE066")
+                continue
+            c, left = self.store.category(e), (first - self.today).days
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 58 if self.hover == ("event", e) else
+                              40 if left <= 0 else 22))
+            p.drawRoundedRect(r, 7, 7)
+            p.setBrush(QColor(c.color))
+            p.drawRoundedRect(QRectF(r.x() + 6, r.y() + 6, 5, r.height() - 12), 2.5, 2.5)
+            self.text(p, QRectF(r.x() + 20, r.y(), self.fs(36), r.height()), str(first.day),
+                      font(self.fs(20), True), CHALK, Qt.AlignCenter)
+            self.text(p, QRectF(r.x() + 24 + self.fs(36), r.y(), self.fs(40), r.height()),
+                      DAYS_SHORT[first.weekday()], font(self.fs(12)), CHALK, alpha=.8)
+            tx = r.x() + 30 + self.fs(76)
+            tw = r.right() - tx - self.fs(110)
+            tf = font(self.fs(14), True)
+            self.text(p, QRectF(tx, r.y() + 4, tw, self.fs(20)),
+                      QFontMetricsF(tf).elidedText(e.title, Qt.ElideRight, tw), tf, CHALK)
+            extra = f"  ·  {e.days} days" if e.days > 1 else ""
+            self.text(p, QRectF(tx, r.y() + self.fs(23), tw, self.fs(17)),
+                      c.name + extra + ("  ·  every year" if e.yearly else ""),
+                      font(self.fs(12)), CHALK, alpha=.75)
+            when = ("Today" if left <= 0 else "Tomorrow" if left == 1 else f"in {left} days")
+            self.text(p, QRectF(r.right() - self.fs(104), r.y(), self.fs(92), r.height()), when,
+                      font(self.fs(13), left <= 7), "#FFE066" if left <= 7 else CHALK,
+                      Qt.AlignVCenter | Qt.AlignRight)
+        p.restore()
+
+    def paint_banners(self, p):
+        for e, rect, clip, label in self.banners:
+            c = self.store.category(e)
+            p.save()
+            p.setClipRect(clip)
+            over = self.hover == ("event", e)
+            p.setPen(QPen(QColor("#FFFFFF"), 1.2) if over else Qt.NoPen)
+            p.setBrush(QColor(c.color))
+            p.drawRoundedRect(rect, 4, 4)
+            small = rect.height() < self.fs(18)
+            f = font(self.fs(10.5 if small else 12), True)
+            lines = wrap(label, f, rect.width() - 12, 1 if small or self.view == "day" else 2)
+            lh = rect.height() if len(lines) == 1 else self.fs(16)
+            top = rect.y() + (rect.height() - lh * len(lines)) / 2
+            for i, line in enumerate(lines):
+                self.text(p, QRectF(rect.x() + 6, top + i * lh, rect.width() - 8, lh), line,
+                          f, on_color(c.color))
+            p.restore()
+
     def tick_box(self, r, style):
         if style == "strip":
             s = min(self.fs(STRIP) - 3, r.height() - 3)
@@ -962,10 +1417,13 @@ class Board(QWidget):
             self.paint_page(p)
         elif self.view == "done":
             self.paint_done(p)
+        elif self.view == "dates":
+            self.paint_dates(p)
         else:
             for d, cell in self.cells.items():
                 self.paint_day(p, d, cell, bool(target) and target[0] == d.isoformat())
             self.paint_pool(p, bool(target) and target[0] == self.pool_key)
+        self.paint_banners(p)
         for note, rect, clip, style in self.placed:
             if note is not self.drag:
                 p.save()
@@ -986,6 +1444,9 @@ class Board(QWidget):
                 and date.fromisoformat(n.day) in self.cells for n in self.store.notes):
             self.paint_hint(p, "Click a day to add a note.")
         for rect, kind, arg in self.hits:
+            if kind == "moredays":
+                self.text(p, rect.adjusted(4, 0, 0, 0), f"+{arg[1]} days",
+                          font(self.fs(11), True), "#FFE066")
             if kind == "more":
                 self.text(p, rect.adjusted(4, 0, 0, 0), f"+{arg[1]} more",
                           font(self.fs(11), True), CHALK)
@@ -1023,7 +1484,7 @@ class Board(QWidget):
                       f, CHALK)
         labels = {("go", -1): "‹", ("go", 1): "›", ("go", 0): "Today",
                   ("view", "day"): "Day", ("view", "week"): "Week", ("view", "month"): "Month",
-                  ("view", "done"): "Done"}
+                  ("view", "done"): "Done", ("view", "dates"): "Dates"}
         for rect, kind, arg in self.hits:
             if kind not in ("go", "view", "menu"):
                 continue
@@ -1133,6 +1594,12 @@ class Board(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(255, 255, 255, a))
         p.drawRoundedRect(cell, 5, 5)
+        events = self.store.events_on(d)
+        if events:                       # the whole day takes a hint of the colour
+            tint = QColor(self.store.category(events[0]).color)
+            tint.setAlpha(40 if other or past else 80)
+            p.setBrush(tint)
+            p.drawRoundedRect(cell, 5, 5)
         ink = .45 if other else .6 if past else 1.0
         if month:
             if cell.y() < HEADER + self.fs(20) + 1:
@@ -1159,7 +1626,7 @@ class Board(QWidget):
         if self.hover == ("day", d) and not self.drag:
             plus = (QRectF(cell.right() - 20, cell.y() + 2, 17, self.fs(18)) if month else
                     QRectF(cell.x(), cell.bottom() - 28, cell.width(), 24))
-            if month or not self.store.shown(d.isoformat()):
+            if month or not (self.store.shown(d.isoformat()) or events):
                 self.text(p, plus, "+" if month else "+ Add note",
                           font(self.fs(16 if month else 13)), CHALK, Qt.AlignCenter, .9)
 
@@ -1481,7 +1948,7 @@ class Board(QWidget):
         x, y = cell.x() + (self.fs(136) if week and not day else 0), cell.y()
         if bool(day) == week:       # stacked areas: open below the last note
             y = max([r.bottom() + 7 for m, r, _, _ in self.placed if m.day == key]
-                    + [y + self.fs(46 if day else 54)])
+                    + [y + self.fs(46 if day else 54) + self.banner_room.get(day, 0)])
         self.editor.open(n, QRectF(x, y, 10, 10), True)
 
     def edit_note(self, note):
@@ -1531,6 +1998,38 @@ class Board(QWidget):
         del rows[i]
         parent.text = "\n".join(rows).strip()
         self.store.put(piece, key, before)
+
+    # ---- important days
+    def edit_event(self, event=None, day=None):
+        self.commit_all()
+        if day is None:
+            day = self.anchor if self.view != "dates" else self.today
+        dialog = EventDialog(self.store, day, event)
+        if dialog.exec() == QDialog.Accepted:
+            self.forget()
+            dialog.apply()
+            self.save()
+            self.refresh()
+
+    def delete_event(self, event):
+        if QMessageBox.question(None, APP, f"Delete “{event.title}”?") == QMessageBox.Yes:
+            self.store.events.remove(event)
+            self.save()
+            self.refresh()
+
+    def edit_categories(self):
+        self.commit_all()
+        CategoryDialog(self.store).exec()
+        self.save()
+        self.refresh()
+
+    def add_holidays(self):
+        added = self.store.add_turkish_holidays(self.today.year)
+        self.save()
+        self.refresh()
+        QMessageBox.information(
+            None, APP, f"{added} holidays added.\nRamazan and Kurban Bayramı are included "
+            "for 2027; add later years by hand." if added else "They are already on your board.")
 
     # ---- tick
     def toggle(self, note):
@@ -1683,7 +2182,7 @@ class Board(QWidget):
         if self.source and any(m is self.source[0] and r.contains(pos)
                                for m, r, _, _ in self.placed):
             return (), None, None          # dropped back onto its own paper
-        if self.view == "done":
+        if self.view in ("done", "dates"):
             return (), None, None
         areas = [(d.isoformat(), c) for d, c in self.cells.items()]
         if self.view == "day":
@@ -1781,9 +2280,12 @@ class Board(QWidget):
             tip = "Done"
         elif kind == "menu":
             tip = "Menu"
+        elif kind == "event":
+            tip = f"{arg.title}\n{self.store.category(arg).name}"
         self.setToolTip(tip)
         hover = ((kind, arg) if kind in ("day", "pool", "piece", "go", "view", "menu",
-                                         "open", "line", "tick", "rowtick") else None)
+                                         "open", "line", "tick", "rowtick", "event",
+                                         "filter", "newdate", "cats") else None)
         note = arg if kind in ("note", "tick") else arg[0] if kind in ("piece", "rowtick") else None
         if hover != self.hover or note is not self.hover_note:
             self.hover, self.hover_note = hover, note
@@ -1843,6 +2345,18 @@ class Board(QWidget):
             self.set_view(arg)
         elif kind == "more":
             self.set_view("week", arg[0])
+        elif kind == "moredays":
+            self.set_view("day", arg[0])
+        elif kind == "event":
+            self.edit_event(arg)
+        elif kind == "newdate":
+            self.edit_event()
+        elif kind == "cats":
+            self.edit_categories()
+        elif kind == "filter":
+            arg.hidden = not arg.hidden
+            self.save()
+            self.refresh()
         elif kind == "menu":
             self.main_menu().exec(self.mapToGlobal((rect.bottomLeft() * self.z).toPoint()))
 
@@ -1854,7 +2368,7 @@ class Board(QWidget):
         self.commit_all()
         dy = e.angleDelta().y() or e.angleDelta().x()
         pos = e.position() / self.z
-        if self.view in ("day", "done"):
+        if self.view in ("day", "done", "dates"):
             key = self.view
         elif self.pool.contains(pos):
             key = None
@@ -1876,8 +2390,20 @@ class Board(QWidget):
             kind, note = "note", note[0]
         if kind == "tick":
             kind = "note"
+        if kind == "event":
+            m = QMenu(self)
+            m.addAction("Edit important day…", lambda: self.edit_event(note))
+            m.addAction("Delete", lambda: self.delete_event(note))
+            m.exec(e.globalPos())
+            return
         if kind != "note":
-            self.main_menu().exec(e.globalPos())
+            menu = self.main_menu()
+            day = (note if kind in ("day", "paper", "open") else None)
+            if day:
+                add = QAction(f"Add important day on {day.day} {MONTHS[day.month - 1]}…", menu)
+                add.triggered.connect(lambda: self.edit_event(day=day))
+                menu.insertAction(menu.actions()[0], add)
+            menu.exec(e.globalPos())
             return
         m = QMenu(self)
         m.addAction("Edit", lambda: self.edit_note(note))
@@ -1894,7 +2420,7 @@ class Board(QWidget):
             m.addAction(f"Move to next month ({MONTHS[later.month - 1]})",
                         lambda: self.set_note(note, day=month_key(later)))
         m.addSeparator()
-        m.addAction("Sil", lambda: self.delete_note(note))
+        m.addAction("Delete", lambda: self.delete_note(note))
         m.exec(e.globalPos())
 
     # ---- menu
@@ -1909,6 +2435,22 @@ class Board(QWidget):
             m.addAction("Show board", self.show)
         else:
             m.addAction("Hide board", self.hide)
+        m.addSeparator()
+        m.addAction("Add important day…", lambda: self.edit_event())
+        m.addAction("Categories…", self.edit_categories)
+        m.addAction("Add Turkish holidays", self.add_holidays)
+        m.addSeparator()
+        sizes = m.addMenu("Board size")
+        for name, w, h in BOARD_SIZES:
+            sizes.addAction(name, lambda w=w, h=h: self.set_size(w, h))
+        text = m.addMenu("Text size")
+        chosen = QActionGroup(text)
+        for name, v in TEXT_SIZES:
+            a = QAction(name, text, checkable=True)
+            a.setChecked(self.store.settings.get("scale", 1.0) == v)
+            a.triggered.connect(lambda _=False, v=v: self.set_text_size(v))
+            chosen.addAction(a)
+            text.addAction(a)
         lock = m.addAction("Lock position and size")
         lock.setCheckable(True)
         lock.setChecked(bool(self.store.settings.get("locked")))
